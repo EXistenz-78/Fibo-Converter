@@ -190,6 +190,7 @@ struct ContentView: View {
       H3View().tabItem { Text("MiniMax H3 Image") }
       MingView().tabItem { Text("Ming-Image") }
       MingLayerView().tabItem { Text("Ming Layer") }
+      VAEView().tabItem { Text("VAE") }
     }
     .padding(.top, 8)
   }

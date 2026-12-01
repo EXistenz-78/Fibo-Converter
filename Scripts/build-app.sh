@@ -6,10 +6,9 @@ cd "$(dirname "$0")/.."
 FORK="${FORK:-$HOME/Software developement/DT Hub/Developer-krea2/fork-ming-layer}"
 APP="build/Model Converter.app"
 
+# Always built: an older binary may lack a conversion the app now offers (the build is quick when nothing changed).
 for tool in ModelConverter QuantI8x; do
-  if [ ! -x "$FORK/.build/release/$tool" ]; then
-    (cd "$FORK" && swift build -c release --product "$tool")
-  fi
+  (cd "$FORK" && swift build -c release --product "$tool")
 done
 swift build -c release
 rm -rf "$APP"
@@ -25,7 +24,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>com.exiztenz.fibo-converter</string>
 <key>CFBundleName</key><string>Model Converter</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.4</string>
+<key>CFBundleShortVersionString</key><string>1.5</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
