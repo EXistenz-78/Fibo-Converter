@@ -27,7 +27,7 @@ registers them in the models folder's `custom.json`:
   the design as the start image, batch size = layers + 1, guidance 3.
 
 - **VAE** (new in 1.5): converts another VAE (a safetensors file) for MiniMax H3 Image or Qwen Image 2.1 to a ckpt named
-  `<name>_vae_f16.ckpt` in the models folder, so a model can use it instead of its own (DT Hub 1.12's Models tab lists it
+  `<name>_vae_f16.ckpt` in the models folder, so a model can use it instead of its own (DT Hub's Models tab lists it
   under "Add a file…"). It does not touch `custom.json` and never replaces a file. Checked against the official VAEs
   (same tensors, shapes and format; the Qwen conversion also with pictures) with Ostris's H3 VAE and a Qwen Image 2.1
   texture-fix VAE.
