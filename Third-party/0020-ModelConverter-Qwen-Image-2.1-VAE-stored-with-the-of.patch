@@ -1,0 +1,27 @@
+From 19f298bb095423ee4978ea3308409ca3036dcb7a Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Tue, 1 Dec 2026 20:15:18 +0100
+Subject: [PATCH 20/20] ModelConverter: Qwen Image 2.1 VAE stored with the
+ official tensor format
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index c531ab4..5ab7ee2 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -621,7 +621,7 @@ struct Converter: ParsableCommand {
+             }
+             guard shape.reduce(1, *) == values.count else { throw QwenImage2_1VAEError.unexpectedShape(target.key) }
+             let tensor = Tensor<FloatType>(
+-              from: Tensor<Float>(values, kind: .CPU, format: .NHWC, shape: TensorShape(shape)))
++              from: Tensor<Float>(values, kind: .CPU, format: .NCHW, shape: TensorShape(shape)))
+             store.write("\(target.table)[t-\(target.layer)-0-\(target.index)]", tensor: tensor)
+           }
+         }
+-- 
+2.54.0 (Apple Git-157)
+

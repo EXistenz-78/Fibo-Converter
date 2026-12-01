@@ -1,0 +1,67 @@
+From 65342a1c2ba964571d58aa32664eb324863d9a9b Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Tue, 1 Dec 2026 09:20:54 +0100
+Subject: [PATCH 18/20] SeedVR2: encode images past 16.7 megapixels in tiles
+
+SeedVR2 encodes the whole image at once. Its first layer holds
+height x width x 128 values: past 2^31 (16,777,216 pixels) the graph's
+32-bit sizes wrap and the rows past that point are never written, so the
+bottom of the image comes out of old memory, blurred and shifted (seen at
+4416x4416 and 5184x5184, the line exactly at pixel 2^24). A single image
+that large is now encoded in 2,048-pixel tiles with a 128-pixel overlap,
+as MiniMax H3 Image does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../SwiftDiffusion/Sources/FirstStage.swift   | 27 +++++++++++++++----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/Libraries/SwiftDiffusion/Sources/FirstStage.swift b/Libraries/SwiftDiffusion/Sources/FirstStage.swift
+index 8c402b3..2d58e53 100644
+--- a/Libraries/SwiftDiffusion/Sources/FirstStage.swift
++++ b/Libraries/SwiftDiffusion/Sources/FirstStage.swift
+@@ -2202,19 +2202,36 @@ extension FirstStage {
+       causalAttentionMask = nil
+     case .seedvr2_3b, .seedvr2_7b:
+       let startDepth = shape[0]
+-      tiledEncoding = false
+-      let encoderUsesFlashAttention = usesFlashAttention && (startWidth * startHeight >= 256 * 176)
++      // SeedVR2 encodes the whole image at once. Its first layer holds height x width x 128
++      // values: past 2^31 (16,777,216 pixels) the graph's 32-bit sizes wrap and the rows past that
++      // point are never written, so the bottom of the image comes out of the old memory, blurred
++      // and shifted. A single image that large is encoded in 2,048-pixel tiles with a 128-pixel
++      // overlap (half of it here, as `encodingTileOverlap` is doubled later).
++      let fitsAtOnce = shape[1] * shape[2] * 128 <= Int(Int32.max)
++      tiledEncoding = startDepth == 1 && !fitsAtOnce
++      if tiledEncoding {
++        encodingTileSize.width = min(startWidth, 256)
++        encodingTileSize.height = min(startHeight, 256)
++        encodingTileOverlap = 8
++      }
++      let encoderHeight = tiledEncoding ? encodingTileSize.height * scaleFactor : shape[1]
++      let encoderWidth = tiledEncoding ? encodingTileSize.width * scaleFactor : shape[2]
++      let encoderUsesFlashAttention =
++        usesFlashAttention
++        && (encoderWidth / scaleFactor * encoderHeight / scaleFactor >= 256 * 176)
+       encoder =
+         existingEncoder
+         ?? SeedVR2Encoder3D(
+-          startDepth: startDepth, startHeight: shape[1], startWidth: shape[2],
++          startDepth: startDepth, startHeight: encoderHeight, startWidth: encoderWidth,
+           usesFlashAttention: encoderUsesFlashAttention)
+       if existingEncoder == nil {
+         encoder.maxConcurrency = .limit(4)
++        let input =
++          tiledEncoding ? x[0..<startDepth, 0..<encoderHeight, 0..<encoderWidth, 0..<shape[3]].copied() : x
+         if highPrecision {
+-          encoder.compile(inputs: DynamicGraph.Tensor<Float>(from: x))
++          encoder.compile(inputs: DynamicGraph.Tensor<Float>(from: input))
+         } else {
+-          encoder.compile(inputs: x)
++          encoder.compile(inputs: input)
+         }
+         graph.openStore(
+           filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
+-- 
+2.54.0 (Apple Git-157)
+

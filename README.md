@@ -1,6 +1,6 @@
 # Model Converter
 
-A small macOS app with four tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
+A small macOS app with six tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
 registers them in the models folder's `custom.json`:
 
 - **Fibo 2.0 Edit Turbo**: merges the two transformer files of [briaai/Fibo-2.0-edit-turbo](https://huggingface.co/briaai/Fibo-2.0-edit-turbo),
@@ -25,6 +25,12 @@ registers them in the models folder's `custom.json`:
   differ from the Layer file (connector, projections, query tokens; on APFS the shared 18 GB are a clone). Download the two
   Layer files of Comfy-Org/Ming-Image (about 49 GB); the result adds about 8 GB. It runs on the server of DT Hub 1.10.0+:
   the design as the start image, batch size = layers + 1, guidance 3.
+
+- **VAE** (new in 1.5): converts another VAE (a safetensors file) for MiniMax H3 Image or Qwen Image 2.1 to a ckpt named
+  `<name>_vae_f16.ckpt` in the models folder, so a model can use it instead of its own (DT Hub 1.12's Models tab lists it
+  under "Add a file…"). It does not touch `custom.json` and never replaces a file. Checked against the official VAEs
+  (same tensors, shapes and format; the Qwen conversion also with pictures) with Ostris's H3 VAE and a Qwen Image 2.1
+  texture-fix VAE.
 
 The Any-safetensors and MiniMax H3 tabs are new in 1.1 and have only been tested with stand-in tools, not on real weights.
 

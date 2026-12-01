@@ -1,0 +1,166 @@
+From 50b93b7378d429906f33dfd74825542e9b72ed57 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Tue, 1 Dec 2026 20:13:39 +0100
+Subject: [PATCH 19/20] ModelConverter: Qwen Image 2.1 VAE from its original
+ safetensors
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift | 127 ++++++++++++++++++++++++++++
+ 1 file changed, 127 insertions(+)
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 2172845..c531ab4 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -48,6 +48,12 @@ struct Converter: ParsableCommand {
+       "Convert Ming-Image's VAE (4 channels, RGBA): --file is ComfyUI's ming_image_vae_bf16.safetensors (Comfy-Org/Ming-Image, vae/). Writes <name>_f16.ckpt."
+   )
+   var mingVae = false
++  @Flag(
++    name: .customLong("qwen-image-2-1-vae"),
++    help:
++      "Convert a Qwen Image 2.1 VAE: --file is a safetensors file with its original names (conv1, encoder.downsamples, decoder.upsamples). Writes <name>_f16.ckpt."
++  )
++  var qwenImage21Vae = false
+   @Flag(
+     help:
+       "Convert Ming-Image's vision tower and image projection (image editing): --file is ComfyUI's ming_image_0.1_ling_mini_2.0_bf16.safetensors. Writes <name>_f16.ckpt."
+@@ -88,6 +94,10 @@ struct Converter: ParsableCommand {
+       try convertMingVAE()
+       return
+     }
++    if qwenImage21Vae {
++      try convertQwenImage2_1VAE()
++      return
++    }
+     if mingVision {
+       try convertMingVision()
+       return
+@@ -507,6 +517,123 @@ struct Converter: ParsableCommand {
+     print("Wrote \(outputPath) and \(tokenizerPath.path)")
+   }
+ 
++  private enum QwenImage2_1VAEError: Error {
++    case cannotOpenFile(String)
++    case unknownTensor(String)
++    case incomplete(written: Int, expected: Int)
++    case unexpectedShape(String)
++  }
++
++  /// The engine's table and layer name for a weight of the original Qwen Image 2.1 VAE file, and whether it is the
++  /// layer's weight (0) or bias (1); nil for the temporal convolutions, which a single picture never uses; throws for
++  /// a name that is not understood.
++  private static func qwenImage2_1VAEName(_ key: String) throws -> (table: String, layer: String, index: Int)? {
++    if key.contains(".time_conv.") { return nil }
++    let unknown = QwenImage2_1VAEError.unknownTensor(key)
++    var parts = key.split(separator: ".").map(String.init)
++    guard let last = parts.popLast(), ["weight", "bias", "gamma"].contains(last) else { throw unknown }
++    let index = last == "bias" ? 1 : 0
++    if parts == ["conv1"] { return ("__encoder__", "quant_conv", index) }
++    if parts == ["conv2"] { return ("__decoder__", "post_quant_conv", index) }
++    guard parts.count >= 2, parts[0] == "encoder" || parts[0] == "decoder" else { throw unknown }
++    let side = parts[0]
++    let table = "__\(side)__"
++    func named(_ layer: String) -> (table: String, layer: String, index: Int) { (table, "\(side)_\(layer)", index) }
++    let rest = Array(parts.dropFirst())
++    // The four layers of a residual block, by their position in it.
++    let residual = ["0": "norm1", "2": "conv1", "3": "norm2", "6": "conv2"]
++    switch rest[0] {
++    case "conv1" where rest.count == 1: return named("conv_in")
++    case "head" where rest.count == 2:
++      if rest[1] == "0" { return named("norm_out") }
++      if rest[1] == "2" { return named("conv_out") }
++    case "middle" where rest.count >= 3:
++      if rest[1] == "1", rest.count == 3 {
++        guard ["norm", "to_qkv", "proj"].contains(rest[2]) else { throw unknown }
++        return named("mid_block_attentions_0_\(rest[2])")
++      }
++      if rest.count == 4, rest[2] == "residual", let block = ["0": "0", "2": "1"][rest[1]], let layer = residual[rest[3]] {
++        return named("mid_block_resnets_\(block)_\(layer)")
++      }
++    case "downsamples", "upsamples":
++      let down = rest[0] == "downsamples"
++      guard down == (side == "encoder"), rest.count >= 5, rest[2] == rest[0], let stage = Int(rest[1]),
++        let block = Int(rest[3])
++      else { throw unknown }
++      let prefix = "\(down ? "down" : "up")_blocks_\(stage)"
++      // A residual stage has two blocks going down and three going up; the resampling comes after them.
++      if rest[4] == "resample", rest.count == 6, rest[5] == "1", block == (down ? 2 : 3) {
++        return named("\(prefix)_\(down ? "downsampler" : "upsampler")_resample_1")
++      }
++      guard block < (down ? 2 : 3) else { throw unknown }
++      if rest[4] == "shortcut", rest.count == 5 { return named("\(prefix)_resnets_\(block)_conv_shortcut") }
++      if rest[4] == "residual", rest.count == 6, let layer = residual[rest[5]] {
++        return named("\(prefix)_resnets_\(block)_\(layer)")
++      }
++    default: break
++    }
++    throw unknown
++  }
++
++  /// Converts a Qwen Image 2.1 VAE from its original names to the tensors the engine reads (`QwenImage2_1VAE.swift`).
++  /// The file's convolutions are 3D with one frame; the engine's are 2D.
++  private func convertQwenImage2_1VAE() throws {
++    guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: file)) else {
++      throw QwenImage2_1VAEError.cannotOpenFile(file)
++    }
++    let expected = 226
++    let states = safeTensors.states
++    // Every name is understood before anything is written.
++    var targets = [(key: String, table: String, layer: String, index: Int)]()
++    for key in states.keys.sorted() {
++      guard let target = try Self.qwenImage2_1VAEName(key) else { continue }
++      targets.append((key, target.table, target.layer, target.index))
++    }
++    let names = Set(targets.map { "\($0.table)[t-\($0.layer)-0-\($0.index)]" })
++    guard targets.count == expected, names.count == expected else {
++      throw QwenImage2_1VAEError.incomplete(written: names.count, expected: expected)
++    }
++    let graph = DynamicGraph()
++    let fileName = Importer.cleanup(filename: name)
++    let outputPath = URL(fileURLWithPath: outputDirectory)
++      .appendingPathComponent("\(fileName)_f16.ckpt").path
++    do {
++      try graph.openStore(outputPath) { store in
++        store.removeAll()
++        try store.withTransaction {
++          for target in targets {
++            guard let descriptor = states[target.key] else { throw QwenImage2_1VAEError.unknownTensor(target.key) }
++            let source = try safeTensors.with(descriptor) { Tensor<Float>(from: $0).toCPU() }
++            let from = Array(source.shape)
++            let shape: [Int]
++            if target.key.hasSuffix(".gamma") {
++              shape = [1, from[0], 1, 1]
++            } else if from.count == 5 {
++              guard from[2] == 1 else { throw QwenImage2_1VAEError.unexpectedShape(target.key) }
++              shape = [from[0], from[1], from[3], from[4]]
++            } else {
++              shape = from
++            }
++            let values = source.withUnsafeBytes {
++              Array(
++                UnsafeBufferPointer(
++                  start: $0.baseAddress!.assumingMemoryBound(to: Float.self), count: from.reduce(1, *)))
++            }
++            guard shape.reduce(1, *) == values.count else { throw QwenImage2_1VAEError.unexpectedShape(target.key) }
++            let tensor = Tensor<FloatType>(
++              from: Tensor<Float>(values, kind: .CPU, format: .NHWC, shape: TensorShape(shape)))
++            store.write("\(target.table)[t-\(target.layer)-0-\(target.index)]", tensor: tensor)
++          }
++        }
++      }
++    } catch {
++      try? FileManager.default.removeItem(atPath: outputPath)
++      throw error
++    }
++    print("Wrote \(outputPath): \(targets.count) of \(states.count) tensors used")
++    print("Not used: \(states.count - targets.count) temporal tensors")
++  }
++
+   /// Converts Ming-Image's VAE with the Wan VAE graph (RGBA on both ends): `__encoder__[...]`,
+   /// `__decoder__[...]`, as the engine reads them.
+   private func convertMingVAE() throws {
+-- 
+2.54.0 (Apple Git-157)
+
