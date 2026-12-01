@@ -117,7 +117,7 @@ final class VAEConversionTests: XCTestCase {
     // Again, with a working tool: the leftovers of the failed run do not get in the way.
     try stub(writes)
     try await WorkRunner().run(VAEConversion.steps(job), work: job.work) { _ in }
-    // The work folder is the runner's to remove (, after a success).
+    // The work folder is the runner's to remove (`RunController`, after a success).
     XCTAssertEqual(
       Set(try FileManager.default.contentsOfDirectory(atPath: models.path)),
       ["my_vae_f16.ckpt", "my_vae_f16.ckpt-tensordata", "_vae-work"])
@@ -133,5 +133,23 @@ final class VAEConversionTests: XCTestCase {
     } catch {}
     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "mine\n")
     XCTAssertFalse(FileManager.default.fileExists(atPath: target.path + "-tensordata"))
+  }
+}
+
+/// A VAE conversion with the real tool. Skipped unless VAE_REAL_INPUT (a safetensors file), VAE_REAL_FAMILY (`h3` or
+/// `qwen`), VAE_REAL_HELPERS (the folder with ModelConverter), VAE_REAL_NAME and VAE_REAL_MODELS (the folder to put it in)
+/// are set.
+final class VAERealConversionTests: XCTestCase {
+  func testRealConversion() async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let input = env["VAE_REAL_INPUT"], let family = env["VAE_REAL_FAMILY"], let helpers = env["VAE_REAL_HELPERS"],
+      let name = env["VAE_REAL_NAME"], let models = env["VAE_REAL_MODELS"]
+    else { throw XCTSkip("Set VAE_REAL_INPUT, VAE_REAL_FAMILY, VAE_REAL_HELPERS, VAE_REAL_NAME and VAE_REAL_MODELS.") }
+    let folder = URL(fileURLWithPath: models)
+    let job = VAEJob(
+      input: URL(fileURLWithPath: input), name: name, family: family == "h3" ? .h3Image : .qwenImage21, models: folder,
+      work: folder.appendingPathComponent("_vae-work"), helpers: URL(fileURLWithPath: helpers))
+    try await WorkRunner().run(VAEConversion.steps(job), work: job.work) { event in print(event) }
+    try? FileManager.default.removeItem(at: job.work)
   }
 }
