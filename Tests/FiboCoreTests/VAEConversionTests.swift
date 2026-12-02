@@ -64,7 +64,9 @@ final class VAEConversionTests: XCTestCase {
     XCTAssertEqual(VAEConversion.fileName(for: "Texture Fix/è"), "texture_fix___vae_f16.ckpt")
     XCTAssertEqual(VAEConversion.fileName(for: " x_vae "), "x_vae_f16.ckpt")
     XCTAssertEqual(VAEConversion.fileName(for: "x_vae_f16.ckpt"), "x_vae_f16.ckpt")
-    XCTAssertEqual(VAEConversion.fileName(for: "../Ostris-1.0"), ".._ostris-1.0_vae_f16.ckpt")
+    XCTAssertEqual(VAEConversion.fileName(for: "../Ostris-1.0"), "_ostris-1.0_vae_f16.ckpt")
+    XCTAssertEqual(VAEConversion.fileName(for: ".hidden"), "hidden_vae_f16.ckpt")
+    XCTAssertLessThanOrEqual(VAEConversion.fileName(for: String(repeating: "a", count: 400))!.utf8.count, 200)
     XCTAssertNil(VAEConversion.fileName(for: "  "))
     XCTAssertNil(VAEConversion.fileName(for: "/_."))
   }
@@ -88,10 +90,15 @@ final class VAEConversionTests: XCTestCase {
   func testATakenOrOfficialNameIsRefused() throws {
     try Data([1]).write(to: models.appendingPathComponent("a_vae_f16.ckpt"))
     XCTAssertNotNil(VAEConversion.problem(input: try h3(), family: .h3Image, name: "A", models: models))
-    for official in ["minimax_h3_image", "qwen_image_2.1_vae", "Qwen_Image_2.1", "flux_2", "seedvr2"] {
+    for official in ["minimax_h3_image", "qwen_image_2.1_vae", "Qwen_Image_2.1", "flux_2", "seedvr2", "SDXL", "qwen_image_layered", "ltx_2_audio_video", "ltx_2.3_audio_video", "minimax_h3", "anything_v3"] {
       XCTAssertNotNil(VAEConversion.problem(input: try h3(), family: .h3Image, name: official, models: models), official)
     }
     XCTAssertNotNil(VAEConversion.problem(input: try h3(), family: .h3Image, name: " ", models: models))
+  }
+
+  func testALeftoverDataFileOfThatNameIsRefused() throws {
+    try Data([1]).write(to: models.appendingPathComponent("a_vae_f16.ckpt-tensordata"))
+    XCTAssertNotNil(VAEConversion.problem(input: try h3(), family: .h3Image, name: "A", models: models))
   }
 
   func testTheResultArrivesWithTheChosenName() async throws {

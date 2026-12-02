@@ -1,0 +1,331 @@
+From f580cb6234649e37d5535bfac704aac34e80c9a2 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 08:42:19 +0100
+Subject: [PATCH] ModelConverter: Qwen Image 2.1 VAE names missing weights and
+ checks every shape
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift | 271 +++++++++++++++++++++++++++-
+ 1 file changed, 266 insertions(+), 5 deletions(-)
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 5ab7ee2..2c03c41 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -517,11 +517,24 @@ struct Converter: ParsableCommand {
+     print("Wrote \(outputPath) and \(tokenizerPath.path)")
+   }
+ 
+-  private enum QwenImage2_1VAEError: Error {
++  private enum QwenImage2_1VAEError: Error, CustomStringConvertible {
+     case cannotOpenFile(String)
+     case unknownTensor(String)
+-    case incomplete(written: Int, expected: Int)
++    case missing([String])
++    case unexpected([String])
+     case unexpectedShape(String)
++
++    var description: String {
++      switch self {
++      case .cannotOpenFile(let file): return "Cannot open \(file) as a safetensors file."
++      case .unknownTensor(let key): return "Unknown tensor in the Qwen Image 2.1 VAE file: \(key)."
++      case .missing(let names):
++        return "The Qwen Image 2.1 VAE file lacks \(names.count) weights: \(names.prefix(5).joined(separator: ", "))."
++      case .unexpected(let names):
++        return "The file has weights a Qwen Image 2.1 VAE does not: \(names.prefix(5).joined(separator: ", "))."
++      case .unexpectedShape(let key): return "The weight \(key) has a shape a Qwen Image 2.1 VAE does not have."
++      }
++    }
+   }
+ 
+   /// The engine's table and layer name for a weight of the original Qwen Image 2.1 VAE file, and whether it is the
+@@ -581,7 +594,7 @@ struct Converter: ParsableCommand {
+     guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: file)) else {
+       throw QwenImage2_1VAEError.cannotOpenFile(file)
+     }
+-    let expected = 226
++    let expected = QwenImage2_1VAEShapes.expected
+     let states = safeTensors.states
+     // Every name is understood before anything is written.
+     var targets = [(key: String, table: String, layer: String, index: Int)]()
+@@ -590,8 +603,11 @@ struct Converter: ParsableCommand {
+       targets.append((key, target.table, target.layer, target.index))
+     }
+     let names = Set(targets.map { "\($0.table)[t-\($0.layer)-0-\($0.index)]" })
+-    guard targets.count == expected, names.count == expected else {
+-      throw QwenImage2_1VAEError.incomplete(written: names.count, expected: expected)
++    let missing = Set(expected.keys).subtracting(names).sorted()
++    guard missing.isEmpty else { throw QwenImage2_1VAEError.missing(missing) }
++    let extra = names.subtracting(expected.keys).sorted()
++    guard extra.isEmpty, targets.count == expected.count else {
++      throw QwenImage2_1VAEError.unexpected(extra.isEmpty ? ["a name used twice"] : extra)
+     }
+     let graph = DynamicGraph()
+     let fileName = Importer.cleanup(filename: name)
+@@ -620,6 +636,8 @@ struct Converter: ParsableCommand {
+                   start: $0.baseAddress!.assumingMemoryBound(to: Float.self), count: from.reduce(1, *)))
+             }
+             guard shape.reduce(1, *) == values.count else { throw QwenImage2_1VAEError.unexpectedShape(target.key) }
++            let tensorName = "\(target.table)[t-\(target.layer)-0-\(target.index)]"
++            guard expected[tensorName] == shape else { throw QwenImage2_1VAEError.unexpectedShape(target.key) }
+             let tensor = Tensor<FloatType>(
+               from: Tensor<Float>(values, kind: .CPU, format: .NCHW, shape: TensorShape(shape)))
+             store.write("\(target.table)[t-\(target.layer)-0-\(target.index)]", tensor: tensor)
+@@ -628,6 +646,7 @@ struct Converter: ParsableCommand {
+       }
+     } catch {
+       try? FileManager.default.removeItem(atPath: outputPath)
++      try? FileManager.default.removeItem(atPath: outputPath + "-tensordata")
+       throw error
+     }
+     print("Wrote \(outputPath): \(targets.count) of \(states.count) tensors used")
+@@ -1086,3 +1105,245 @@ struct Converter: ParsableCommand {
+     print("Wrote Fibo 2.0 text encoder to \(outputPath)")
+   }
+ }
++
++/// The 226 tensors of the Qwen Image 2.1 VAE the engine reads, with their shapes, from the official
++/// `qwen_image_2.1_vae_f16.ckpt`: `<table>[t-<layer>-0-<0 weight | 1 bias>] <dimensions joined by x>`.
++enum QwenImage2_1VAEShapes {
++  static let expected: [String: [Int]] = {
++    var table = [String: [Int]]()
++    for line in text.split(separator: "\n") {
++      let parts = line.split(separator: " ")
++      table[String(parts[0])] = parts[1].split(separator: "x").compactMap { Int($0) }
++    }
++    return table
++  }()
++
++  private static let text = """
++__decoder__[t-decoder_conv_in-0-0] 1152x64x3x3
++__decoder__[t-decoder_conv_in-0-1] 1152
++__decoder__[t-decoder_conv_out-0-0] 4x144x3x3
++__decoder__[t-decoder_conv_out-0-1] 4
++__decoder__[t-decoder_mid_block_attentions_0_norm-0-0] 1x1152x1x1
++__decoder__[t-decoder_mid_block_attentions_0_proj-0-0] 1152x1152x1x1
++__decoder__[t-decoder_mid_block_attentions_0_proj-0-1] 1152
++__decoder__[t-decoder_mid_block_attentions_0_to_qkv-0-0] 3456x1152x1x1
++__decoder__[t-decoder_mid_block_attentions_0_to_qkv-0-1] 3456
++__decoder__[t-decoder_mid_block_resnets_0_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_mid_block_resnets_0_conv1-0-1] 1152
++__decoder__[t-decoder_mid_block_resnets_0_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_mid_block_resnets_0_conv2-0-1] 1152
++__decoder__[t-decoder_mid_block_resnets_0_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_mid_block_resnets_0_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_mid_block_resnets_1_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_mid_block_resnets_1_conv1-0-1] 1152
++__decoder__[t-decoder_mid_block_resnets_1_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_mid_block_resnets_1_conv2-0-1] 1152
++__decoder__[t-decoder_mid_block_resnets_1_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_mid_block_resnets_1_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_norm_out-0-0] 1x144x1x1
++__decoder__[t-decoder_up_blocks_0_resnets_0_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_resnets_0_conv1-0-1] 1152
++__decoder__[t-decoder_up_blocks_0_resnets_0_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_resnets_0_conv2-0-1] 1152
++__decoder__[t-decoder_up_blocks_0_resnets_0_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_0_resnets_0_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_0_resnets_1_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_resnets_1_conv1-0-1] 1152
++__decoder__[t-decoder_up_blocks_0_resnets_1_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_resnets_1_conv2-0-1] 1152
++__decoder__[t-decoder_up_blocks_0_resnets_1_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_0_resnets_1_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_0_resnets_2_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_resnets_2_conv1-0-1] 1152
++__decoder__[t-decoder_up_blocks_0_resnets_2_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_resnets_2_conv2-0-1] 1152
++__decoder__[t-decoder_up_blocks_0_resnets_2_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_0_resnets_2_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_0_upsampler_resample_1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_0_upsampler_resample_1-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_0_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_resnets_0_conv1-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_0_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_resnets_0_conv2-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_0_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_1_resnets_0_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_1_resnets_1_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_resnets_1_conv1-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_1_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_resnets_1_conv2-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_1_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_1_resnets_1_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_1_resnets_2_conv1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_resnets_2_conv1-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_2_conv2-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_resnets_2_conv2-0-1] 1152
++__decoder__[t-decoder_up_blocks_1_resnets_2_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_1_resnets_2_norm2-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_1_upsampler_resample_1-0-0] 1152x1152x3x3
++__decoder__[t-decoder_up_blocks_1_upsampler_resample_1-0-1] 1152
++__decoder__[t-decoder_up_blocks_2_resnets_0_conv1-0-0] 576x1152x3x3
++__decoder__[t-decoder_up_blocks_2_resnets_0_conv1-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_0_conv2-0-0] 576x576x3x3
++__decoder__[t-decoder_up_blocks_2_resnets_0_conv2-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_0_conv_shortcut-0-0] 576x1152x1x1
++__decoder__[t-decoder_up_blocks_2_resnets_0_conv_shortcut-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_0_norm1-0-0] 1x1152x1x1
++__decoder__[t-decoder_up_blocks_2_resnets_0_norm2-0-0] 1x576x1x1
++__decoder__[t-decoder_up_blocks_2_resnets_1_conv1-0-0] 576x576x3x3
++__decoder__[t-decoder_up_blocks_2_resnets_1_conv1-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_1_conv2-0-0] 576x576x3x3
++__decoder__[t-decoder_up_blocks_2_resnets_1_conv2-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_1_norm1-0-0] 1x576x1x1
++__decoder__[t-decoder_up_blocks_2_resnets_1_norm2-0-0] 1x576x1x1
++__decoder__[t-decoder_up_blocks_2_resnets_2_conv1-0-0] 576x576x3x3
++__decoder__[t-decoder_up_blocks_2_resnets_2_conv1-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_2_conv2-0-0] 576x576x3x3
++__decoder__[t-decoder_up_blocks_2_resnets_2_conv2-0-1] 576
++__decoder__[t-decoder_up_blocks_2_resnets_2_norm1-0-0] 1x576x1x1
++__decoder__[t-decoder_up_blocks_2_resnets_2_norm2-0-0] 1x576x1x1
++__decoder__[t-decoder_up_blocks_2_upsampler_resample_1-0-0] 576x576x3x3
++__decoder__[t-decoder_up_blocks_2_upsampler_resample_1-0-1] 576
++__decoder__[t-decoder_up_blocks_3_resnets_0_conv1-0-0] 288x576x3x3
++__decoder__[t-decoder_up_blocks_3_resnets_0_conv1-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_0_conv2-0-0] 288x288x3x3
++__decoder__[t-decoder_up_blocks_3_resnets_0_conv2-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_0_conv_shortcut-0-0] 288x576x1x1
++__decoder__[t-decoder_up_blocks_3_resnets_0_conv_shortcut-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_0_norm1-0-0] 1x576x1x1
++__decoder__[t-decoder_up_blocks_3_resnets_0_norm2-0-0] 1x288x1x1
++__decoder__[t-decoder_up_blocks_3_resnets_1_conv1-0-0] 288x288x3x3
++__decoder__[t-decoder_up_blocks_3_resnets_1_conv1-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_1_conv2-0-0] 288x288x3x3
++__decoder__[t-decoder_up_blocks_3_resnets_1_conv2-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_1_norm1-0-0] 1x288x1x1
++__decoder__[t-decoder_up_blocks_3_resnets_1_norm2-0-0] 1x288x1x1
++__decoder__[t-decoder_up_blocks_3_resnets_2_conv1-0-0] 288x288x3x3
++__decoder__[t-decoder_up_blocks_3_resnets_2_conv1-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_2_conv2-0-0] 288x288x3x3
++__decoder__[t-decoder_up_blocks_3_resnets_2_conv2-0-1] 288
++__decoder__[t-decoder_up_blocks_3_resnets_2_norm1-0-0] 1x288x1x1
++__decoder__[t-decoder_up_blocks_3_resnets_2_norm2-0-0] 1x288x1x1
++__decoder__[t-decoder_up_blocks_3_upsampler_resample_1-0-0] 288x288x3x3
++__decoder__[t-decoder_up_blocks_3_upsampler_resample_1-0-1] 288
++__decoder__[t-decoder_up_blocks_4_resnets_0_conv1-0-0] 144x288x3x3
++__decoder__[t-decoder_up_blocks_4_resnets_0_conv1-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_0_conv2-0-0] 144x144x3x3
++__decoder__[t-decoder_up_blocks_4_resnets_0_conv2-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_0_conv_shortcut-0-0] 144x288x1x1
++__decoder__[t-decoder_up_blocks_4_resnets_0_conv_shortcut-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_0_norm1-0-0] 1x288x1x1
++__decoder__[t-decoder_up_blocks_4_resnets_0_norm2-0-0] 1x144x1x1
++__decoder__[t-decoder_up_blocks_4_resnets_1_conv1-0-0] 144x144x3x3
++__decoder__[t-decoder_up_blocks_4_resnets_1_conv1-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_1_conv2-0-0] 144x144x3x3
++__decoder__[t-decoder_up_blocks_4_resnets_1_conv2-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_1_norm1-0-0] 1x144x1x1
++__decoder__[t-decoder_up_blocks_4_resnets_1_norm2-0-0] 1x144x1x1
++__decoder__[t-decoder_up_blocks_4_resnets_2_conv1-0-0] 144x144x3x3
++__decoder__[t-decoder_up_blocks_4_resnets_2_conv1-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_2_conv2-0-0] 144x144x3x3
++__decoder__[t-decoder_up_blocks_4_resnets_2_conv2-0-1] 144
++__decoder__[t-decoder_up_blocks_4_resnets_2_norm1-0-0] 1x144x1x1
++__decoder__[t-decoder_up_blocks_4_resnets_2_norm2-0-0] 1x144x1x1
++__decoder__[t-post_quant_conv-0-0] 64x64x1x1
++__decoder__[t-post_quant_conv-0-1] 64
++__encoder__[t-encoder_conv_in-0-0] 96x4x3x3
++__encoder__[t-encoder_conv_in-0-1] 96
++__encoder__[t-encoder_conv_out-0-0] 128x768x3x3
++__encoder__[t-encoder_conv_out-0-1] 128
++__encoder__[t-encoder_down_blocks_0_downsampler_resample_1-0-0] 96x96x3x3
++__encoder__[t-encoder_down_blocks_0_downsampler_resample_1-0-1] 96
++__encoder__[t-encoder_down_blocks_0_resnets_0_conv1-0-0] 96x96x3x3
++__encoder__[t-encoder_down_blocks_0_resnets_0_conv1-0-1] 96
++__encoder__[t-encoder_down_blocks_0_resnets_0_conv2-0-0] 96x96x3x3
++__encoder__[t-encoder_down_blocks_0_resnets_0_conv2-0-1] 96
++__encoder__[t-encoder_down_blocks_0_resnets_0_norm1-0-0] 1x96x1x1
++__encoder__[t-encoder_down_blocks_0_resnets_0_norm2-0-0] 1x96x1x1
++__encoder__[t-encoder_down_blocks_0_resnets_1_conv1-0-0] 96x96x3x3
++__encoder__[t-encoder_down_blocks_0_resnets_1_conv1-0-1] 96
++__encoder__[t-encoder_down_blocks_0_resnets_1_conv2-0-0] 96x96x3x3
++__encoder__[t-encoder_down_blocks_0_resnets_1_conv2-0-1] 96
++__encoder__[t-encoder_down_blocks_0_resnets_1_norm1-0-0] 1x96x1x1
++__encoder__[t-encoder_down_blocks_0_resnets_1_norm2-0-0] 1x96x1x1
++__encoder__[t-encoder_down_blocks_1_downsampler_resample_1-0-0] 192x192x3x3
++__encoder__[t-encoder_down_blocks_1_downsampler_resample_1-0-1] 192
++__encoder__[t-encoder_down_blocks_1_resnets_0_conv1-0-0] 192x96x3x3
++__encoder__[t-encoder_down_blocks_1_resnets_0_conv1-0-1] 192
++__encoder__[t-encoder_down_blocks_1_resnets_0_conv2-0-0] 192x192x3x3
++__encoder__[t-encoder_down_blocks_1_resnets_0_conv2-0-1] 192
++__encoder__[t-encoder_down_blocks_1_resnets_0_conv_shortcut-0-0] 192x96x1x1
++__encoder__[t-encoder_down_blocks_1_resnets_0_conv_shortcut-0-1] 192
++__encoder__[t-encoder_down_blocks_1_resnets_0_norm1-0-0] 1x96x1x1
++__encoder__[t-encoder_down_blocks_1_resnets_0_norm2-0-0] 1x192x1x1
++__encoder__[t-encoder_down_blocks_1_resnets_1_conv1-0-0] 192x192x3x3
++__encoder__[t-encoder_down_blocks_1_resnets_1_conv1-0-1] 192
++__encoder__[t-encoder_down_blocks_1_resnets_1_conv2-0-0] 192x192x3x3
++__encoder__[t-encoder_down_blocks_1_resnets_1_conv2-0-1] 192
++__encoder__[t-encoder_down_blocks_1_resnets_1_norm1-0-0] 1x192x1x1
++__encoder__[t-encoder_down_blocks_1_resnets_1_norm2-0-0] 1x192x1x1
++__encoder__[t-encoder_down_blocks_2_downsampler_resample_1-0-0] 384x384x3x3
++__encoder__[t-encoder_down_blocks_2_downsampler_resample_1-0-1] 384
++__encoder__[t-encoder_down_blocks_2_resnets_0_conv1-0-0] 384x192x3x3
++__encoder__[t-encoder_down_blocks_2_resnets_0_conv1-0-1] 384
++__encoder__[t-encoder_down_blocks_2_resnets_0_conv2-0-0] 384x384x3x3
++__encoder__[t-encoder_down_blocks_2_resnets_0_conv2-0-1] 384
++__encoder__[t-encoder_down_blocks_2_resnets_0_conv_shortcut-0-0] 384x192x1x1
++__encoder__[t-encoder_down_blocks_2_resnets_0_conv_shortcut-0-1] 384
++__encoder__[t-encoder_down_blocks_2_resnets_0_norm1-0-0] 1x192x1x1
++__encoder__[t-encoder_down_blocks_2_resnets_0_norm2-0-0] 1x384x1x1
++__encoder__[t-encoder_down_blocks_2_resnets_1_conv1-0-0] 384x384x3x3
++__encoder__[t-encoder_down_blocks_2_resnets_1_conv1-0-1] 384
++__encoder__[t-encoder_down_blocks_2_resnets_1_conv2-0-0] 384x384x3x3
++__encoder__[t-encoder_down_blocks_2_resnets_1_conv2-0-1] 384
++__encoder__[t-encoder_down_blocks_2_resnets_1_norm1-0-0] 1x384x1x1
++__encoder__[t-encoder_down_blocks_2_resnets_1_norm2-0-0] 1x384x1x1
++__encoder__[t-encoder_down_blocks_3_downsampler_resample_1-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_3_downsampler_resample_1-0-1] 768
++__encoder__[t-encoder_down_blocks_3_resnets_0_conv1-0-0] 768x384x3x3
++__encoder__[t-encoder_down_blocks_3_resnets_0_conv1-0-1] 768
++__encoder__[t-encoder_down_blocks_3_resnets_0_conv2-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_3_resnets_0_conv2-0-1] 768
++__encoder__[t-encoder_down_blocks_3_resnets_0_conv_shortcut-0-0] 768x384x1x1
++__encoder__[t-encoder_down_blocks_3_resnets_0_conv_shortcut-0-1] 768
++__encoder__[t-encoder_down_blocks_3_resnets_0_norm1-0-0] 1x384x1x1
++__encoder__[t-encoder_down_blocks_3_resnets_0_norm2-0-0] 1x768x1x1
++__encoder__[t-encoder_down_blocks_3_resnets_1_conv1-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_3_resnets_1_conv1-0-1] 768
++__encoder__[t-encoder_down_blocks_3_resnets_1_conv2-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_3_resnets_1_conv2-0-1] 768
++__encoder__[t-encoder_down_blocks_3_resnets_1_norm1-0-0] 1x768x1x1
++__encoder__[t-encoder_down_blocks_3_resnets_1_norm2-0-0] 1x768x1x1
++__encoder__[t-encoder_down_blocks_4_resnets_0_conv1-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_4_resnets_0_conv1-0-1] 768
++__encoder__[t-encoder_down_blocks_4_resnets_0_conv2-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_4_resnets_0_conv2-0-1] 768
++__encoder__[t-encoder_down_blocks_4_resnets_0_norm1-0-0] 1x768x1x1
++__encoder__[t-encoder_down_blocks_4_resnets_0_norm2-0-0] 1x768x1x1
++__encoder__[t-encoder_down_blocks_4_resnets_1_conv1-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_4_resnets_1_conv1-0-1] 768
++__encoder__[t-encoder_down_blocks_4_resnets_1_conv2-0-0] 768x768x3x3
++__encoder__[t-encoder_down_blocks_4_resnets_1_conv2-0-1] 768
++__encoder__[t-encoder_down_blocks_4_resnets_1_norm1-0-0] 1x768x1x1
++__encoder__[t-encoder_down_blocks_4_resnets_1_norm2-0-0] 1x768x1x1
++__encoder__[t-encoder_mid_block_attentions_0_norm-0-0] 1x768x1x1
++__encoder__[t-encoder_mid_block_attentions_0_proj-0-0] 768x768x1x1
++__encoder__[t-encoder_mid_block_attentions_0_proj-0-1] 768
++__encoder__[t-encoder_mid_block_attentions_0_to_qkv-0-0] 2304x768x1x1
++__encoder__[t-encoder_mid_block_attentions_0_to_qkv-0-1] 2304
++__encoder__[t-encoder_mid_block_resnets_0_conv1-0-0] 768x768x3x3
++__encoder__[t-encoder_mid_block_resnets_0_conv1-0-1] 768
++__encoder__[t-encoder_mid_block_resnets_0_conv2-0-0] 768x768x3x3
++__encoder__[t-encoder_mid_block_resnets_0_conv2-0-1] 768
++__encoder__[t-encoder_mid_block_resnets_0_norm1-0-0] 1x768x1x1
++__encoder__[t-encoder_mid_block_resnets_0_norm2-0-0] 1x768x1x1
++__encoder__[t-encoder_mid_block_resnets_1_conv1-0-0] 768x768x3x3
++__encoder__[t-encoder_mid_block_resnets_1_conv1-0-1] 768
++__encoder__[t-encoder_mid_block_resnets_1_conv2-0-0] 768x768x3x3
++__encoder__[t-encoder_mid_block_resnets_1_conv2-0-1] 768
++__encoder__[t-encoder_mid_block_resnets_1_norm1-0-0] 1x768x1x1
++__encoder__[t-encoder_mid_block_resnets_1_norm2-0-0] 1x768x1x1
++__encoder__[t-encoder_norm_out-0-0] 1x768x1x1
++__encoder__[t-quant_conv-0-0] 128x128x1x1
++__encoder__[t-quant_conv-0-1] 128
++"""
++}
+-- 
+2.54.0 (Apple Git-157)
+

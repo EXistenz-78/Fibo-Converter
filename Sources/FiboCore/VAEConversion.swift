@@ -46,7 +46,8 @@ public enum VAEConversion {
   /// The VAEs the engine's models name themselves: their names are not given away.
   static let officialNames: Set<String> = [
     "flux_1", "flux_2", "sd3", "qwen_image", "qwen_image_2.1", "minimax_h3_image", "ming_image", "seedvr2",
-    "hunyuan_video", "wan_v2.1_video", "wan_v2.2_video",
+    "hunyuan_video", "wan_v2.1_video", "wan_v2.2_video", "sdxl", "qwen_image_layered", "ltx_2_audio_video",
+    "ltx_2.3_audio_video", "minimax_h3", "anything_v3",
   ]
 
   /// The name without the endings, in the characters a file name of the models folder takes.
@@ -54,6 +55,8 @@ public enum VAEConversion {
     let text = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     var safe = String(text.map { $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) ? $0 : "_" })
     for ending in [".ckpt", "_f16", "_vae"] where safe.hasSuffix(ending) { safe.removeLast(ending.count) }
+    // No hidden file, and a name the file system takes.
+    safe = String(safe.drop { $0 == "." }.prefix(100))
     return safe.contains { $0.isLetter || $0.isNumber } ? safe : nil
   }
 
@@ -66,7 +69,8 @@ public enum VAEConversion {
   public static func problem(input: URL, family: VAEFamily, name: String, models: URL) -> String? {
     guard let base = base(for: name), let file = fileName(for: name) else { return "Give the VAE a name." }
     if officialNames.contains(base) { return "\(file) is the name of an official VAE: choose another." }
-    if FileManager.default.fileExists(atPath: models.appendingPathComponent(file).path) {
+    let taken = models.appendingPathComponent(file).path
+    if FileManager.default.fileExists(atPath: taken) || FileManager.default.fileExists(atPath: taken + "-tensordata") {
       return "\(file) is already in the models folder: choose another name."
     }
     do {
@@ -106,7 +110,13 @@ public enum VAEConversion {
         }
         // The data first: the .ckpt is what the apps list, and it appears only with everything in place.
         if manager.fileExists(atPath: data.path) { try manager.moveItem(at: data, to: targetData) }
-        try manager.moveItem(at: made, to: target)
+        do {
+          try manager.moveItem(at: made, to: target)
+        } catch {
+          // Without its .ckpt the data would only be in the way of the next try.
+          if manager.fileExists(atPath: targetData.path) { try? manager.moveItem(at: targetData, to: data) }
+          throw error
+        }
       },
     ]
   }
