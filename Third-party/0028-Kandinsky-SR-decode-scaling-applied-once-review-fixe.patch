@@ -1,0 +1,197 @@
+From 7db93e1859143c46200c5680c6e0f7cb15dd98f4 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 19:01:57 +0100
+Subject: [PATCH 28/28] Kandinsky SR: decode scaling applied once, review fixes
+
+- The FirstStage of this path uses identity latents scaling (makeFirstStage):
+  run already divides by 0.3611, FirstStage.decode divided a second time.
+  Test checks the real FirstStage scale is identity.
+- load takes ffDim from the ff_in weight and fails clearly on a mismatch.
+- gRPC: no start image for kandinsky_sr is invalidArgument.
+- ComputeUnits: one-step model, no steps/strength scaling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sources/ImageGenerationServiceImpl.swift  |  5 +++
+ .../Sources/KandinskySRGenerator.swift        | 41 +++++++++++++++++--
+ .../Sources/LocalImageGenerator.swift         | 12 ++----
+ .../Tests/KandinskySRGeneratorTests.swift     | 29 +++++++++++++
+ Libraries/ModelZoo/Sources/ComputeUnits.swift |  9 ++--
+ 5 files changed, 82 insertions(+), 14 deletions(-)
+
+diff --git a/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift b/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift
+index 1abd0e1..c69a32b 100644
+--- a/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift
++++ b/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift
+@@ -474,6 +474,11 @@ public final class ImageGenerationServiceImpl: ImageGenerationServiceProvider {
+       // Kandinsky ImageSR reads `strength` as a baked timestep: refuse any other value with a status
+       // the client can show (it names the allowed values), instead of an empty result.
+       if ModelZoo.versionForModel(configuration.model ?? "") == .kandinskySR {
++        guard image != nil else {
++          throw GRPCStatus(
++            code: .invalidArgument,
++            message: "Kandinsky ImageSR needs a start image: it only restores or upscales one.")
++        }
+         do {
+           _ = try KandinskySRTimesteps.index(forStrength: configuration.strength)
+         } catch {
+diff --git a/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift b/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+index d613e41..b94a1cf 100644
+--- a/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+@@ -184,7 +184,33 @@ public struct KandinskySRGenerator {
+ }
+ 
+ extension KandinskySRGenerator {
+-  /// The real pipeline: FLUX VAE through `firstStage` (version `.kandinskySR`, latents scaling without shift) and the
++  /// The latents scaling the FLUX VAE `FirstStage` of this path must use: identity. `run` applies 0.3611 itself
++  /// (`lq = mode·0.3611`, `decode((lq − t·pred)/0.3611)`), and `FirstStage.decode` divides by its own scaling
++  /// factor, so a FirstStage built with the model's 0.3611 would divide twice. `FirstStage.encode` returns the raw
++  /// posterior (no scaling), so the encode side needs nothing.
++  public static let firstStageLatentsScaling:
++    (
++      mean: [Float]?, std: [Float]?, scalingFactor: Float, shiftFactor: Float?, audioMean: [Float]?,
++      audioStd: [Float]?
++    ) = (nil, nil, 1, nil, nil, nil)
++
++  /// The FLUX VAE for this path: version `.kandinskySR` (FLUX graph), identity latents scaling, never tiled inside
++  /// a 1024 px tile. Nothing is loaded until the first encode/decode.
++  public static func makeFirstStage(
++    filePath: String, highPrecisionKeysAndValues: Bool, highPrecisionFallback: Bool,
++    externalOnDemand: Bool, usesFlashAttention: Bool, deviceProperties: DeviceProperties
++  ) -> FirstStage<FloatType> {
++    let untiled = TiledConfiguration(
++      isEnabled: false, tileSize: .init(width: 16, height: 16), tileOverlap: 2)
++    return FirstStage<FloatType>(
++      filePath: filePath, version: .kandinskySR, latentsScaling: firstStageLatentsScaling,
++      highPrecisionKeysAndValues: highPrecisionKeysAndValues,
++      highPrecisionFallback: highPrecisionFallback, tiledDecoding: untiled, tiledDiffusion: untiled,
++      externalOnDemand: externalOnDemand, usesFlashAttention: usesFlashAttention,
++      alternativeFilePath: nil, alternativeDecoderVersion: nil, deviceProperties: deviceProperties)
++  }
++
++  /// The real pipeline: FLUX VAE through `firstStage` (built by `makeFirstStage`: identity latents scaling) and the
+   /// DiT read from the converted checkpoint at `ditFilePath` (`__dit__` weights plus the FP32 `kandinsky_sr.*` tables,
+   /// see the comment above `convertKandinskySR` in the ModelConverter). The configuration (block count, width, head
+   /// size, table rows) is read from the file. Models are loaded on first use and kept for every tile of the run.
+@@ -198,6 +224,7 @@ extension KandinskySRGenerator {
+     var biasTables = [Tensor<Float>]()
+     var timeTable: Tensor<Float>? = nil
+     var headDim = 0
++    var ffInShape = [Int]()
+     graph.openStore(
+       ditFilePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: ditFilePath)
+     ) { store in
+@@ -220,6 +247,10 @@ extension KandinskySRGenerator {
+       headDim =
+         store.read("__dit__[t-query_norm-0-0]", codec: [.ezm7, .q6p, .q8p, .i8x, .jit, .externalData])
+         .map { $0.shape.reduce(1, *) } ?? 0
++      // The feed-forward input weight is [ffDim, modelDim].
++      ffInShape =
++        store.read("__dit__[t-ff_in-0-0]", codec: [.ezm7, .q6p, .q8p, .i8x, .jit, .externalData])
++        .map { Array($0.shape) } ?? []
+     }
+     guard let timeTable, !modulationTables.isEmpty, modulationTables.count == biasTables.count,
+       headDim > 0, headDim % 8 == 0
+@@ -234,9 +265,13 @@ extension KandinskySRGenerator {
+         stage: "time_embed_table", found: Array(timeTable.shape),
+         expected: [KandinskySRTimesteps.baked.count, 512])
+     }
+-    // The checkpoint has no other place holding the feed-forward width: the official model uses 4× the width.
++    guard ffInShape.count == 2, ffInShape[1] == modelDim, ffInShape[0] > 0 else {
++      throw KandinskySRGeneratorError.unexpectedShape(
++        stage: "checkpoint \(ditFilePath) feed-forward input weight", found: ffInShape,
++        expected: [modelDim * 4, modelDim])
++    }
+     let configuration = KandinskySRConfiguration(
+-      modelDim: modelDim, ffDim: modelDim * 4, blocks: modulationTables.count, headDim: headDim,
++      modelDim: modelDim, ffDim: ffInShape[0], blocks: modulationTables.count, headDim: headDim,
+       axes: (headDim / 4, headDim * 3 / 8, headDim * 3 / 8), timesteps: timesteps)
+     let latentTile = Self.latentTile
+     let rotary = graph.variable(
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index 6c28e9b..4e72499 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -9791,16 +9791,12 @@ extension LocalImageGenerator {
+     let autoencoderFile =
+       ModelZoo.autoencoderForModel(file).flatMap { ModelZoo.isModelDownloaded($0) ? $0 : nil }
+       ?? "flux_1_vae_f16.ckpt"
+-    // Whole 1024 px tiles: the VAE never tiles inside them.
+-    let untiled = TiledConfiguration(
+-      isEnabled: false, tileSize: .init(width: 16, height: 16), tileOverlap: 2)
+-    let firstStage = FirstStage<FloatType>(
+-      filePath: ModelZoo.filePathForModelDownloaded(autoencoderFile), version: .kandinskySR,
+-      latentsScaling: ModelZoo.latentsScalingForModel(file),
++    // Identity latents scaling: the generator applies 0.3611 itself (see makeFirstStage).
++    let firstStage = KandinskySRGenerator.makeFirstStage(
++      filePath: ModelZoo.filePathForModelDownloaded(autoencoderFile),
+       highPrecisionKeysAndValues: ModelZoo.isHighPrecisionAutoencoderForModel(file),
+       highPrecisionFallback: DeviceCapability.isHighPrecisionVAEFallbackEnabled(scale: tileScale),
+-      tiledDecoding: untiled, tiledDiffusion: untiled, externalOnDemand: vaeExternalOnDemand,
+-      usesFlashAttention: isMFAEnabled, alternativeFilePath: nil, alternativeDecoderVersion: nil,
++      externalOnDemand: vaeExternalOnDemand, usesFlashAttention: isMFAEnabled,
+       deviceProperties: DeviceCapability.deviceProperties)
+     let cancelled = KandinskySRCancellation()
+     cancellation { cancelled.cancel() }
+diff --git a/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift b/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+index 4324698..de5a59e 100644
+--- a/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
++++ b/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+@@ -211,4 +211,33 @@ final class KandinskySRGeneratorTests: XCTestCase {
+         image: Self.image(width: 64, height: 64), strength: 0.05, cancelled: { false },
+         progress: { _, _ in }))
+   }
++
++  // `run` already divides the latent by 0.3611 before `decode` (see testTileMathFollowsTheOfficialOrder),
++  // so the FirstStage behind the real closures must not scale again. FirstStage.decode needs VAE weights,
++  // but it reads the same latentsScaling as FirstStage.scale, which runs without any: an identity scale
++  // here means decode divides by 1 and the 0.3611 is applied exactly once.
++  func testTheRealFirstStageDoesNotScaleTheLatentAgain() {
++    XCTAssertEqual(KandinskySRGenerator.firstStageLatentsScaling.scalingFactor, 1)
++    XCTAssertNil(KandinskySRGenerator.firstStageLatentsScaling.shiftFactor)
++    XCTAssertNil(KandinskySRGenerator.firstStageLatentsScaling.mean)
++    XCTAssertNil(KandinskySRGenerator.firstStageLatentsScaling.std)
++    let firstStage = KandinskySRGenerator.makeFirstStage(
++      filePath: "/nonexistent/kandinsky_sr_vae.ckpt", highPrecisionKeysAndValues: false,
++      highPrecisionFallback: false, externalOnDemand: false, usesFlashAttention: false,
++      deviceProperties: DeviceProperties(
++        isFreadPreferred: false, memoryCapacity: .high, isNHWCPreferred: false,
++        cacheUri: URL(fileURLWithPath: NSTemporaryDirectory()), isPartialOffloadPreferred: false))
++    let graph = DynamicGraph()
++    let values: [Float] = [-2, -0.5, 0.25, 1.75]
++    let scaled = graph.withNoGrad {
++      // GPU: s4nnc has no CPU backend for the half-precision scalar multiply.
++      firstStage.scale(
++        graph.variable(
++          Tensor<FloatType>(values.map { FloatType($0) }, .CPU, .NHWC(1, 1, 1, 4)).toGPU(0))
++      ).rawValue.toCPU()
++    }
++    for (i, value) in values.enumerated() {
++      XCTAssertEqual(Float(scaled[0, 0, 0, i]), value, accuracy: 1e-3)
++    }
++  }
+ }
+diff --git a/Libraries/ModelZoo/Sources/ComputeUnits.swift b/Libraries/ModelZoo/Sources/ComputeUnits.swift
+index 95f544c..bae83ee 100644
+--- a/Libraries/ModelZoo/Sources/ComputeUnits.swift
++++ b/Libraries/ModelZoo/Sources/ComputeUnits.swift
+@@ -674,9 +674,12 @@ public enum ComputeUnits {
+     }
+     let instructionCounts = instructionCountFromResolvedModel(
+       configuration, context: context, hasImage: hasImage, shuffleCount: shuffleCount)
+-    let mainEstimate =
+-      Double(instructionCounts.main) * instructionCalibrationScale
+-      * Double(configuration.steps) * Double(max(configuration.strength, 0.05))
++    // Kandinsky ImageSR runs one DiT pass per tile whatever `steps` says, and its `strength` is a
++    // baked timestep, not the fraction of steps run: its count already covers the whole job.
++    let stepScale =
++      context.modelVersion == .kandinskySR
++      ? 1 : Double(configuration.steps) * Double(max(configuration.strength, 0.05))
++    let mainEstimate = Double(instructionCounts.main) * instructionCalibrationScale * stepScale
+     let fixedEstimate = Double(instructionCounts.fixed) * instructionCalibrationScale
+     let biasedEstimate = (mainEstimate + fixedEstimate) * biasMultiplier
+     guard biasedEstimate.isFinite, biasedEstimate > 0 else { return 0 }
+-- 
+2.54.0 (Apple Git-157)
+

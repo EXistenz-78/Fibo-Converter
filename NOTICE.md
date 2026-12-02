@@ -4,16 +4,16 @@
 `ModelConverter` and `QuantI8x`. Both are built from the Draw Things community engine
 (<https://github.com/drawthingsai/draw-things-community>, GPL-3.0), using the
 `atelier-engine` branch of <https://github.com/ianiv/draw-things-community> at commit
-`f4d03b0` (the engine of DT Hub's server) plus the twenty-six patches in `Third-party/` (apply in order with `git am`):
+`f4d03b0` (the engine of DT Hub's server) plus the twenty-eight patches in `Third-party/` (apply in order with `git am`):
 `0001` Krea 2 reference images and `0002` the per-request scheduler (DT Hub's server patch); `0003` SwiftPM targets for
 `ModelConverter` and for `QuantI8x`, an i8x/8-bit S variant of the upstream quantizer; `0004` the MiniMax H3 Image rule
 (following Atelier's `MOSSImporter.quantize`, <https://github.com/ianiv/Atelier>, GPL-3.0); `0005`-`0007` Ming-Image
 (converters for the model, text encoder, vision tower and VAE, its 8-bit S rule, the engine code to run it, editing, and
 Z-Image LoRAs on it); `0008`-`0010` Ming-Image Design-Layer (the connector-only conversion of its text encoder and the
 engine code to run it); `0011`-`0017` seamless tiling (DT Hub's server patch); `0018` SeedVR2 tiled encoding of very large pictures
-(DT Hub's server patch); `0019`-`0021` the Qwen Image 2.1 VAE conversion of `ModelConverter` (the VAE tab); `0022`-`0026` Kandinsky ImageSR
-(the DiT graph, `ModelConverter --kandinsky-sr` and its 8-bit S rule; the engine code that runs the model is not
-included yet). `0001`-`0017` give the
+(DT Hub's server patch); `0019`-`0021` the Qwen Image 2.1 VAE conversion of `ModelConverter` (the VAE tab); `0022`-`0028` Kandinsky ImageSR
+(the DiT graph, `ModelConverter --kandinsky-sr` and its 8-bit S rule, the model family and its one-step tiled
+generator). `0001`-`0017` give the
 engine of DT Hub 1.10.0's server (checked: they reproduce its tree exactly).
 
 That is the complete corresponding source for the bundled binaries: check out that commit,

@@ -1,0 +1,2461 @@
+From 24d967a834093529af43e474d665fd6abe0f83c7 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 18:50:20 +0100
+Subject: [PATCH 27/28] Kandinsky SR: model family, one-step tiled generator
+
+ModelVersion.kandinskySR (kandinsky_sr) with a case in every exhaustive switch.
+KandinskySRGenerator runs the official per-tile order (VAE mode * 0.3611, DiT with the
+baked table row, lq - t*pred, decode, clamp, boundary-aware Hanning blend, crop) with
+injectable VAE/DiT closures; LocalImageGenerator routes kandinsky_sr to it, outside the
+sampler. Unbaked strengths are refused before work (gRPC: invalidArgument naming the
+allowed values); stop is honoured at tile boundaries. ModelZoo entries for the f16 and
+i8x conversions with the FLUX VAE. New SwiftPM/Bazel test target KandinskySRGeneratorTests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Apps/DrawThingsCLI/DrawThingsCLI.swift        |   8 +-
+ Apps/ModelConverter/Converter.swift           |   3 +
+ Apps/ModelQuantizer/Quantizer.swift           |   3 +
+ Apps/QuantI8x/Quantizer.swift                 |   6 +-
+ .../DataModels/Sources/DeviceCapability.swift |   2 +-
+ .../Sources/FeaturesMatrix.swift              |   6 +-
+ .../Sources/ImageGenerationServiceImpl.swift  |   9 +
+ .../Sources/ImageGeneratorUtils.swift         |  11 +-
+ Libraries/LocalImageGenerator/BUILD           |  10 +
+ .../Sources/AudioConditioning.swift           |   2 +-
+ .../Sources/ImageConverter.swift              |   4 +-
+ .../Sources/KandinskySRGenerator.swift        | 303 ++++++++++++++++++
+ .../Sources/LocalImageGenerator.swift         | 173 ++++++++--
+ .../Sources/ModelPreloader.swift              |  12 +-
+ .../Tests/KandinskySRGeneratorTests.swift     | 214 +++++++++++++
+ .../ModelOp/Sources/ControlNetImporter.swift  |   6 +-
+ Libraries/ModelOp/Sources/LoRAExporter.swift  |   4 +-
+ Libraries/ModelOp/Sources/LoRAImporter.swift  |  16 +-
+ Libraries/ModelOp/Sources/ModelImporter.swift |  24 +-
+ Libraries/ModelZoo/Sources/ComputeUnits.swift |  15 +
+ Libraries/ModelZoo/Sources/LoRAZoo.swift      |   2 +
+ Libraries/ModelZoo/Sources/ModelZoo.swift     |  52 ++-
+ .../Sources/TextualInversionZoo.swift         |   4 +-
+ .../SwiftDiffusion/Sources/ControlModel.swift |  42 +--
+ .../Sources/CoreML/UNetCoreML.swift           |   2 +-
+ .../SwiftDiffusion/Sources/FirstStage.swift   |  14 +-
+ .../Sources/Models/KandinskySRSupport.swift   |   6 +
+ .../Sources/Models/UNetProtocol.swift         |  32 +-
+ .../Sources/Samplers/Sampler.swift            |   3 +-
+ .../Sources/TeaCache/TeaCache.swift           |  11 +-
+ .../SwiftDiffusion/Sources/TextEncoder.swift  |  10 +-
+ .../Sources/UNetFixedEncoder.swift            |   8 +-
+ Libraries/Trainer/Sources/LoRATrainer.swift   |  23 +-
+ .../Sources/LoRATrainerCheckpoint.swift       |  16 +-
+ Package.swift                                 |  10 +
+ 35 files changed, 920 insertions(+), 146 deletions(-)
+ create mode 100644 Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+ create mode 100644 Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+
+diff --git a/Apps/DrawThingsCLI/DrawThingsCLI.swift b/Apps/DrawThingsCLI/DrawThingsCLI.swift
+index 54e4a20..30e536f 100644
+--- a/Apps/DrawThingsCLI/DrawThingsCLI.swift
++++ b/Apps/DrawThingsCLI/DrawThingsCLI.swift
+@@ -1741,7 +1741,7 @@ private func defaultImportScale(for version: ModelVersion, artifactFileName: Str
+   case .sdxlBase, .sdxlRefiner, .ssd1b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .zImage,
+     .ernieImage, .wurstchenStageC, .wurstchenStageB, .sd3, .sd3Large, .auraflow, .flux1, .flux2,
+     .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2,
+-    .ltx2_3, .ideogram4, .krea2:
++    .ltx2_3, .ideogram4, .krea2, .kandinskySR:
+     return 16
+   case .pixart:
+     return artifactFileName.contains("512") ? 8 : 16
+@@ -1767,7 +1767,8 @@ private func validateCustomTextEncoderSupport(
+     .qwenImage2_1, .wan22_5b, .zImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage,
+     .cosmos2_5_2b, .cosmos2_5_2_9b,
+     .ltx2, .ltx2_3,
+-    .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++    .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3,
++    .minimaxH3Image:
+     throw ValidationError(
+       "Custom text encoder import is not supported for \(ModelZoo.humanReadableNameForVersion(version))."
+     )
+@@ -1797,7 +1798,8 @@ private func projectedImportedOutputFiles(
+       .qwenImage2_1, .wan22_5b, .zImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage,
+       .cosmos2_5_2b, .cosmos2_5_2_9b,
+       .ltx2,
+-      .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++      .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5,
++      .minimaxH3, .minimaxH3Image:
+       break
+     }
+   }
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 0cc8378..101cb0f 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -293,6 +293,9 @@ struct Converter: ParsableCommand {
+       fatalError()
+     case .kandinsky21, .wurstchenStageC, .wurstchenStageB, .auraflow:
+       fatalError()
++    case .kandinskySR:
++      // Converted by `--kandinsky-sr` (convertKandinskySR), never through this importer.
++      fatalError()
+     }
+     var specification = Specification(
+       name: name, file: "\(fileName)_f16.ckpt", version: modelVersion, modifier: modifier,
+diff --git a/Apps/ModelQuantizer/Quantizer.swift b/Apps/ModelQuantizer/Quantizer.swift
+index 8751577..90b940c 100644
+--- a/Apps/ModelQuantizer/Quantizer.swift
++++ b/Apps/ModelQuantizer/Quantizer.swift
+@@ -284,6 +284,9 @@ struct Quantizer: ParsableCommand {
+             }
+           case .ltx2, .ltx2_3, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+             fatalError()
++          case .kandinskySR:
++            // Quantized by QuantI8x (`-m kandinsky_sr`), which keeps the FP32 tables.
++            fatalError()
+           case .mossImage:
+             if tensor.dataType == .Float32 {
+               // time_embedder_2 is kept in FP32 to avoid FP16 underflow.
+diff --git a/Apps/QuantI8x/Quantizer.swift b/Apps/QuantI8x/Quantizer.swift
+index 4b8d29d..dd2c9de 100644
+--- a/Apps/QuantI8x/Quantizer.swift
++++ b/Apps/QuantI8x/Quantizer.swift
+@@ -35,7 +35,8 @@ struct Quantizer: ParsableCommand {
+       """)
+   var textEncoder = false
+ 
+-  /// Kandinsky ImageSR 2.0 has no `ModelVersion` (its graph is only used by the upscaler), so it is its own mode.
++  /// Kandinsky ImageSR 2.0 (`ModelVersion.kandinskySR`) keeps FP32 tables outside the graph's weights, so it is its
++  /// own mode.
+   private func quantizeKandinskySR() {
+     print("Converting \(inputFile), model: kandinsky_sr")
+     let graph = DynamicGraph()
+@@ -289,6 +290,9 @@ struct Quantizer: ParsableCommand {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+             }
++          case .kandinskySR:
++            // Handled by `quantizeKandinskySR()` before this loop.
++            fatalError()
+           case .qwenImage, .qwenImage2_1, .krea2, .ernieImage, .seedvr2_3b, .seedvr2_7b:
+             if key.contains("embedder") || key.contains("pos_embed") || key.contains("-linear-") {
+               $0.write(key, tensor: fp16)
+diff --git a/Libraries/DataModels/Sources/DeviceCapability.swift b/Libraries/DataModels/Sources/DeviceCapability.swift
+index 1ee1307..3d12069 100644
+--- a/Libraries/DataModels/Sources/DeviceCapability.swift
++++ b/Libraries/DataModels/Sources/DeviceCapability.swift
+@@ -853,7 +853,7 @@ public struct DeviceCapability {
+       guard (!isUltraPerformance && !(isMaxPerformance && is8BitModel)) || force else {
+         return false
+       }
+-    case .zImage, .qwenImage2_1, .ernieImage, .ideogram4, .krea2:
++    case .zImage, .qwenImage2_1, .ernieImage, .ideogram4, .krea2, .kandinskySR:
+       guard (!isUltraPerformance && !(isMaxPerformance && is8BitModel)) || force else {
+         return false
+       }
+diff --git a/Libraries/FeaturesMatrix/Sources/FeaturesMatrix.swift b/Libraries/FeaturesMatrix/Sources/FeaturesMatrix.swift
+index d1bd093..34e1b1e 100644
+--- a/Libraries/FeaturesMatrix/Sources/FeaturesMatrix.swift
++++ b/Libraries/FeaturesMatrix/Sources/FeaturesMatrix.swift
+@@ -8,7 +8,7 @@ public enum FeaturesMatrix {
+       return true
+     case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .sd3, .sd3Large, .pixart,
+       .auraflow, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage2_1,
+-      .wan22_5b, .flux2, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++      .wan22_5b, .flux2, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return false
+@@ -22,7 +22,7 @@ public enum FeaturesMatrix {
+       .auraflow, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+       .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage,
+       .ernieImage, .flux2, .flux2_9b,
+-      .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4,
++      .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4,
+       .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return false
+@@ -35,7 +35,7 @@ public enum FeaturesMatrix {
+       return true
+     case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .sd3, .sd3Large, .pixart,
+       .auraflow, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage2_1,
+-      .wan22_5b, .flux2, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
++      .wan22_5b, .flux2, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image, .mossImage:
+       return false
+     }
+diff --git a/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift b/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift
+index 2f1f189..1abd0e1 100644
+--- a/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift
++++ b/Libraries/GRPC/Server/Sources/ImageGenerationServiceImpl.swift
+@@ -471,6 +471,15 @@ public final class ImageGenerationServiceImpl: ImageGenerationServiceProvider {
+       }
+     }
+     do {
++      // Kandinsky ImageSR reads `strength` as a baked timestep: refuse any other value with a status
++      // the client can show (it names the allowed values), instead of an empty result.
++      if ModelZoo.versionForModel(configuration.model ?? "") == .kandinskySR {
++        do {
++          _ = try KandinskySRTimesteps.index(forStrength: configuration.strength)
++        } catch {
++          throw GRPCStatus(code: .invalidArgument, message: "\(error)")
++        }
++      }
+       let trace = ImageGeneratorTrace(fromBridge: true)
+       // Note that the imageGenerator must be local image generator, otherwise it throws.
+       let (images, audio, scaleFactor) = try self.imageGenerator.generate(
+diff --git a/Libraries/ImageGenerator/Sources/ImageGeneratorUtils.swift b/Libraries/ImageGenerator/Sources/ImageGeneratorUtils.swift
+index 1c552ba..5eea718 100644
+--- a/Libraries/ImageGenerator/Sources/ImageGeneratorUtils.swift
++++ b/Libraries/ImageGenerator/Sources/ImageGeneratorUtils.swift
+@@ -184,7 +184,7 @@ public struct ImageGeneratorUtils {
+       .qwenImage, .qwenImage2_1, .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+       .mossImage,
+       .cosmos2_5_2b, .cosmos2_5_2_9b,
+-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3Image:
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .minimaxH3Image:
+       return false
+     case .hunyuanVideo, .svdI2v, .wan21_1_3b, .wan21_14b, .wan22_5b, .ltx2, .ltx2_3,
+       .longcatVideoAvatar1_5, .minimaxH3:
+@@ -294,6 +294,15 @@ public struct ImageGeneratorUtils {
+       return signposts
+     }
+     signposts.insert(.imageEncoded)
++    if version == .kandinskySR {
++      // No text encoder; one DiT step per 1024 px tile, so `.sampling` counts tiles.
++      signposts.remove(.textEncoded)
++      signposts.insert(
++        .sampling(
++          KandinskySRTiling.tileCount(
++            width: Int(configuration.startWidth) * 64, height: Int(configuration.startHeight) * 64)))
++      return signposts
++    }
+     let tEnc = Int(configuration.strength * Float(configuration.steps))
+     signposts.insert(.sampling(tEnc))
+     if version == .wurstchenStageC {
+diff --git a/Libraries/LocalImageGenerator/BUILD b/Libraries/LocalImageGenerator/BUILD
+index 214bae8..d352107 100644
+--- a/Libraries/LocalImageGenerator/BUILD
++++ b/Libraries/LocalImageGenerator/BUILD
+@@ -84,6 +84,16 @@ swift_test(
+     ],
+ )
+ 
++swift_test(
++    name = "KandinskySRGeneratorTests",
++    srcs = ["Tests/KandinskySRGeneratorTests.swift"],
++    deps = [
++        ":LocalImageGenerator",
++        "//Libraries/SwiftDiffusion",
++        "@s4nnc//nnc",
++    ],
++)
++
+ swift_test(
+     name = "ColorCalibrationTests",
+     srcs = [
+diff --git a/Libraries/LocalImageGenerator/Sources/AudioConditioning.swift b/Libraries/LocalImageGenerator/Sources/AudioConditioning.swift
+index 16b6dc6..478babb 100644
+--- a/Libraries/LocalImageGenerator/Sources/AudioConditioning.swift
++++ b/Libraries/LocalImageGenerator/Sources/AudioConditioning.swift
+@@ -115,7 +115,7 @@ extension LocalImageGenerator {
+       .cosmos2_5_2_9b, .ideogram4,
+       .krea2,
+       .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b:
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+       return nil
+     }
+   }
+diff --git a/Libraries/LocalImageGenerator/Sources/ImageConverter.swift b/Libraries/LocalImageGenerator/Sources/ImageConverter.swift
+index ee14421..06297b3 100644
+--- a/Libraries/LocalImageGenerator/Sources/ImageConverter.swift
++++ b/Libraries/LocalImageGenerator/Sources/ImageConverter.swift
+@@ -1008,7 +1008,7 @@ public enum ImageConverter {
+         default:
+           return []
+         }
+-      case .hunyuanVideo, .kandinsky21, .wan22_5b, .seedvr2_3b, .seedvr2_7b, .ideogram4,
++      case .hunyuanVideo, .kandinsky21, .wan22_5b, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4,
+         .wurstchenStageB, .wurstchenStageC, .minimaxH3Image, .mingImage:
+         return []
+       }
+@@ -1466,7 +1466,7 @@ public enum ImageConverter {
+             bytes[i * 4 + 2] = UInt8(min(max(Int(b.isFinite ? b : 0), 0), 255))
+             bytes[i * 4 + 3] = 255
+           }
+-        case .flux1, .hiDreamI1, .zImage, .seedvr2_3b, .seedvr2_7b:
++        case .flux1, .hiDreamI1, .zImage, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+           for i in 0..<imageHeight * imageWidth {
+             let (v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15) = (
+               fp16[i * 16], fp16[i * 16 + 1], fp16[i * 16 + 2], fp16[i * 16 + 3],
+diff --git a/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift b/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+new file mode 100644
+index 0000000..d613e41
+--- /dev/null
++++ b/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+@@ -0,0 +1,303 @@
++import Diffusion
++import Foundation
++import NNC
++
++/// A stop flag set from the cancellation callback (any thread) and read between tiles.
++final class KandinskySRCancellation: @unchecked Sendable {
++  private let lock = NSLock()
++  private var flag = false
++  func cancel() {
++    lock.lock()
++    flag = true
++    lock.unlock()
++  }
++  var isCancelled: Bool {
++    lock.lock()
++    defer { lock.unlock() }
++    return flag
++  }
++}
++
++public enum KandinskySRGeneratorError: Error, CustomStringConvertible {
++  case unexpectedShape(stage: String, found: [Int], expected: [Int])
++
++  public var description: String {
++    switch self {
++    case .unexpectedShape(let stage, let found, let expected):
++      return "Kandinsky ImageSR: the \(stage) returned shape \(found), expected \(expected)."
++    }
++  }
++}
++
++/// One-step, tiled Kandinsky ImageSR 2.0, as the official `KandinskyImageSRPipeline.__call__` with factor 1 (the
++/// image arrives already at the target size): 1024 px tiles, stride 768, replicate padding up to one tile,
++/// boundary-aware Hanning blending, crop to the requested size. Per tile, in the official order:
++/// `lq = encode(tile·2−1).mode()·0.3611`, `pred = DiT(lq, t)`, `corrected = lq − t·pred`,
++/// `pixels = (clamp(decode(corrected/0.3611), −1, 1) + 1)/2`. There is no VAE shift.
++///
++/// The VAE and the DiT are closures so the tiling and the arithmetic can be tested without weights. All closure
++/// tensors are CPU `Float`:
++/// - `encode`: tile pixels [1, 1024, 1024, 3] in −1…1 → the VAE posterior mode [1, 128, 128, 16] (not scaled);
++/// - `dit`: the scaled latent `lq` and the baked table row → the prediction, same shape;
++/// - `decode`: an unscaled latent → pixels [1, 1024, 1024, 3], nominally −1…1 (clamped here).
++/// Only one tile is alive at a time; the full-size buffers are the output accumulator and its weights.
++public struct KandinskySRGenerator {
++  public typealias Encode = (Tensor<Float>) throws -> Tensor<Float>
++  public typealias DiT = (Tensor<Float>, Int) throws -> Tensor<Float>
++  public typealias Decode = (Tensor<Float>) throws -> Tensor<Float>
++
++  /// FLUX VAE `scaling_factor`; the official pipeline ignores `shift_factor`.
++  public static let scalingFactor: Float = 0.3611
++  public static let tile = KandinskySRTiling.tile
++  public static let latentTile = KandinskySRTiling.tile / 8
++
++  public var encode: Encode
++  public var dit: DiT
++  public var decode: Decode
++
++  public init(encode: @escaping Encode, dit: @escaping DiT, decode: @escaping Decode) {
++    self.encode = encode
++    self.dit = dit
++    self.decode = decode
++  }
++
++  /// `image`: [1, H, W, 3] in 0…1 at the target size, any H and W. Returns [1, H, W, 3] in 0…1. Throws
++  /// `KandinskySRError.unbakedTimestep` (naming the allowed values) before any work when `strength` is not a baked
++  /// `t`, and `CancellationError` at the first tile boundary after `cancelled()` turns true. `progress(done, total)`
++  /// is called after every tile.
++  public func run(
++    image: Tensor<FloatType>, strength: Float, cancelled: () -> Bool,
++    progress: (Int, Int) -> Void
++  ) throws -> Tensor<FloatType> {
++    let index = try KandinskySRTimesteps.index(forStrength: strength)
++    let t = KandinskySRTimesteps.baked[index]
++    let shape = image.shape
++    precondition(shape.count == 4 && shape[0] == 1 && shape[3] == 3)
++    let height = shape[1]
++    let width = shape[2]
++    let tile = Self.tile
++    let tops = KandinskySRTiling.positions(
++      length: KandinskySRTiling.paddedLength(height, tile: tile), tile: tile,
++      stride: KandinskySRTiling.stride)
++    let lefts = KandinskySRTiling.positions(
++      length: KandinskySRTiling.paddedLength(width, tile: tile), tile: tile,
++      stride: KandinskySRTiling.stride)
++    let total = tops.count * lefts.count
++    // Input as Float once; the replicate padding is read by clamping coordinates, never materialized.
++    let source: [Float] = image.toCPU().withUnsafeBytes {
++      $0.bindMemory(to: FloatType.self).prefix(height * width * 3).map { Float($0) }
++    }
++    // The padding is cropped away at the end, so only the H×W region is accumulated.
++    var accumulator = [Float](repeating: 0, count: height * width * 3)
++    var weights = [Float](repeating: 0, count: height * width)
++    let latentShape = [1, Self.latentTile, Self.latentTile, 16]
++    let pixelShape = [1, tile, tile, 3]
++    var done = 0
++    for (row, top) in tops.enumerated() {
++      for (column, left) in lefts.enumerated() {
++        if cancelled() { throw CancellationError() }
++        // Official prepare_tiles: crop, clamp to 0…1; then the VAE input is ·2−1.
++        var pixels = Tensor<Float>(.CPU, .NHWC(1, tile, tile, 3))
++        pixels.withUnsafeMutableBytes {
++          let p = $0.bindMemory(to: Float.self)
++          for y in 0..<tile {
++            let sy = min(top + y, height - 1)
++            for x in 0..<tile {
++              let sx = min(left + x, width - 1)
++              for c in 0..<3 {
++                p[(y * tile + x) * 3 + c] = min(max(source[(sy * width + sx) * 3 + c], 0), 1) * 2 - 1
++              }
++            }
++          }
++        }
++        let mode = try encode(pixels)
++        try Self.check(mode, latentShape, "VAE encoder")
++        let lq = Self.map(mode) { $0 * Self.scalingFactor }
++        let prediction = try dit(lq, index)
++        try Self.check(prediction, latentShape, "DiT")
++        let count = latentShape.reduce(1, *)
++        var latent = Tensor<Float>(.CPU, .NHWC(1, Self.latentTile, Self.latentTile, 16))
++        lq.withUnsafeBytes { lqRaw in
++          prediction.withUnsafeBytes { predictionRaw in
++            latent.withUnsafeMutableBytes { outRaw in
++              let a = lqRaw.bindMemory(to: Float.self)
++              let b = predictionRaw.bindMemory(to: Float.self)
++              let o = outRaw.bindMemory(to: Float.self)
++              for i in 0..<count { o[i] = (a[i] - t * b[i]) / Self.scalingFactor }
++            }
++          }
++        }
++        let decoded = try decode(latent)
++        try Self.check(decoded, pixelShape, "VAE decoder")
++        let window = KandinskySRTiling.window(
++          tile: tile, top: row == 0, bottom: row == tops.count - 1, left: column == 0,
++          right: column == lefts.count - 1)
++        decoded.withUnsafeBytes {
++          let d = $0.bindMemory(to: Float.self)
++          for y in 0..<min(tile, height - top) {
++            for x in 0..<min(tile, width - left) {
++              let w = window[y * tile + x]
++              let o = (top + y) * width + left + x
++              weights[o] += w
++              for c in 0..<3 {
++                let v = (min(max(d[(y * tile + x) * 3 + c], -1), 1) + 1) * 0.5
++                accumulator[o * 3 + c] += v * w
++              }
++            }
++          }
++        }
++        done += 1
++        progress(done, total)
++      }
++    }
++    var output = Tensor<FloatType>(.CPU, .NHWC(1, height, width, 3))
++    output.withUnsafeMutableBytes {
++      let o = $0.bindMemory(to: FloatType.self)
++      for i in 0..<(height * width) {
++        // Official `weights.clamp_min(1e-6)`.
++        let w = max(weights[i], 1e-6)
++        for c in 0..<3 { o[i * 3 + c] = FloatType(accumulator[i * 3 + c] / w) }
++      }
++    }
++    return output
++  }
++
++  private static func check(_ tensor: Tensor<Float>, _ expected: [Int], _ stage: String) throws {
++    let found = Array(tensor.shape)
++    guard found == expected else {
++      throw KandinskySRGeneratorError.unexpectedShape(stage: stage, found: found, expected: expected)
++    }
++  }
++
++  private static func map(_ tensor: Tensor<Float>, _ f: (Float) -> Float) -> Tensor<Float> {
++    var result = Tensor<Float>(.CPU, format: tensor.format, shape: tensor.shape)
++    let count = tensor.shape.reduce(1, *)
++    tensor.withUnsafeBytes { inRaw in
++      result.withUnsafeMutableBytes { outRaw in
++        let a = inRaw.bindMemory(to: Float.self)
++        let o = outRaw.bindMemory(to: Float.self)
++        for i in 0..<count { o[i] = f(a[i]) }
++      }
++    }
++    return result
++  }
++}
++
++extension KandinskySRGenerator {
++  /// The real pipeline: FLUX VAE through `firstStage` (version `.kandinskySR`, latents scaling without shift) and the
++  /// DiT read from the converted checkpoint at `ditFilePath` (`__dit__` weights plus the FP32 `kandinsky_sr.*` tables,
++  /// see the comment above `convertKandinskySR` in the ModelConverter). The configuration (block count, width, head
++  /// size, table rows) is read from the file. Models are loaded on first use and kept for every tile of the run.
++  public static func load(
++    graph: DynamicGraph, ditFilePath: String, firstStage: FirstStage<FloatType>,
++    externalOnDemand: Bool
++  ) throws -> KandinskySRGenerator {
++    // Stop requests are honoured between tiles (`run`'s `cancelled`), not inside the VAE.
++    let cancellation: (@escaping () -> Void) -> Void = { _ in }
++    var modulationTables = [Tensor<Float>]()
++    var biasTables = [Tensor<Float>]()
++    var timeTable: Tensor<Float>? = nil
++    var headDim = 0
++    graph.openStore(
++      ditFilePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: ditFilePath)
++    ) { store in
++      let keys = Set(store.keys)
++      var b = 0
++      while keys.contains("kandinsky_sr.visual_modulation_table.\(b)") {
++        guard
++          let modulation = store.read(
++            "kandinsky_sr.visual_modulation_table.\(b)", codec: [.ezm7, .externalData]),
++          let bias = store.read("kandinsky_sr.xattn_bias_table.\(b)", codec: [.ezm7, .externalData])
++        else { break }
++        modulationTables.append(Tensor<Float>(from: modulation).toCPU())
++        biasTables.append(Tensor<Float>(from: bias).toCPU())
++        b += 1
++      }
++      timeTable = store.read("kandinsky_sr.time_embed_table", codec: [.ezm7, .externalData]).map {
++        Tensor<Float>(from: $0).toCPU()
++      }
++      // The per-head RMSNorm weight has exactly head-size elements.
++      headDim =
++        store.read("__dit__[t-query_norm-0-0]", codec: [.ezm7, .q6p, .q8p, .i8x, .jit, .externalData])
++        .map { $0.shape.reduce(1, *) } ?? 0
++    }
++    guard let timeTable, !modulationTables.isEmpty, modulationTables.count == biasTables.count,
++      headDim > 0, headDim % 8 == 0
++    else {
++      throw KandinskySRGeneratorError.unexpectedShape(
++        stage: "checkpoint \(ditFilePath) (Kandinsky ImageSR tables)", found: [], expected: [])
++    }
++    let modelDim = biasTables[0].shape[1]
++    let timesteps = timeTable.shape[0]
++    guard timesteps == KandinskySRTimesteps.baked.count else {
++      throw KandinskySRGeneratorError.unexpectedShape(
++        stage: "time_embed_table", found: Array(timeTable.shape),
++        expected: [KandinskySRTimesteps.baked.count, 512])
++    }
++    // The checkpoint has no other place holding the feed-forward width: the official model uses 4× the width.
++    let configuration = KandinskySRConfiguration(
++      modelDim: modelDim, ffDim: modelDim * 4, blocks: modulationTables.count, headDim: headDim,
++      axes: (headDim / 4, headDim * 3 / 8, headDim * 3 / 8), timesteps: timesteps)
++    let latentTile = Self.latentTile
++    let rotary = graph.variable(
++      Tensor<FloatType>(
++        from: KandinskySRRotaryTable(axes: configuration.axes, height: latentTile, width: latentTile)
++      ).toGPU(0))
++    var ditModel: Model? = nil
++    var ditInputs: (index: Int, time: DynamicGraph.Tensor<Float>, modulation: DynamicGraph.Tensor<Float>)? =
++      nil
++    var encoder: Model? = nil
++    var decoder: Model? = nil
++    let externalData: DynamicGraph.Store.Codec =
++      externalOnDemand ? .externalOnDemand : .externalData
++    return KandinskySRGenerator(
++      encode: { pixels in
++        let x = graph.variable(Tensor<FloatType>(from: pixels).toGPU(0))
++        let (parameters, model) = firstStage.encode(x, encoder: encoder, cancellation: cancellation)
++        encoder = model
++        let shape = parameters.shape
++        // The posterior is mean | logvar; the official pipeline takes `.mode()`, the mean.
++        let mean = parameters[0..<shape[0], 0..<shape[1], 0..<shape[2], 0..<(shape[3] / 2)].copied()
++        return Tensor<Float>(from: mean.rawValue.toCPU())
++      },
++      dit: { lq, index in
++        if ditInputs?.index != index {
++          var time = Tensor<Float>(.CPU, .WC(1, timeTable.shape[1]))
++          for j in 0..<timeTable.shape[1] { time[0, j] = timeTable[index, j] }
++          let modulation = KandinskySRModulationRows(
++            visualModulationTables: modulationTables, xattnBiasTables: biasTables, index: index)
++          ditInputs = (
++            index, graph.variable(time.toGPU(0)), graph.variable(modulation.toGPU(0))
++          )
++        }
++        let x = graph.variable(Tensor<FloatType>(from: lq).toGPU(0))
++        let model: Model
++        if let ditModel {
++          model = ditModel
++        } else {
++          let (dit, _) = KandinskySRDiT(
++            configuration: configuration, height: latentTile, width: latentTile)
++          dit.maxConcurrency = .limit(4)
++          dit.compile(inputs: x, rotary, ditInputs!.time, ditInputs!.modulation)
++          graph.openStore(
++            ditFilePath, flags: .readOnly,
++            externalStore: TensorData.externalStore(filePath: ditFilePath)
++          ) { store in
++            store.read(
++              "dit", model: dit, codec: [.jit, .q6p, .q8p, .ezm7, .i8x, externalData])
++          }
++          ditModel = dit
++          model = dit
++        }
++        let prediction = model(inputs: x, rotary, ditInputs!.time, ditInputs!.modulation)[0].as(
++          of: FloatType.self)
++        return Tensor<Float>(from: prediction.rawValue.toCPU())
++      },
++      decode: { latent in
++        let x = graph.variable(Tensor<FloatType>(from: latent).toGPU(0))
++        let (pixels, _, model) = firstStage.decode(x, decoder: decoder, cancellation: cancellation)
++        decoder = model
++        return Tensor<Float>(from: pixels.rawValue.toCPU())
++      })
++  }
++}
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index db54d02..6c28e9b 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -232,7 +232,7 @@ extension LocalImageGenerator {
+       .fibo2,
+       .mossImage,
+       .cosmos2_5_2b, .cosmos2_5_2_9b,
+-      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
++      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+       .minimaxH3, .minimaxH3Image:
+       samplingTimesteps = []
+       samplingSigmas = []
+@@ -1588,6 +1588,12 @@ extension LocalImageGenerator {
+         ModelZoo.isModelDownloaded($0) ? $0 : nil
+       }) ?? ModelZoo.defaultSpecification.file
+     let modelVersion = ModelZoo.versionForModel(file)
++    // Kandinsky ImageSR: one step per 1024 px tile with baked tables, outside the sampler loop.
++    if modelVersion == .kandinskySR {
++      return generateKandinskySR(
++        image, scaleFactor: scaleFactor, mask: mask, file: file, configuration: configuration,
++        cancellation: cancellation, feedback: feedback)
++    }
+     // Seamless tile (`GenerationConfiguration.seamlessTile`), read only for the four families whose
+     // image RoPE and decoder know the torus; any other version (Ming-Image included) ignores it.
+     // Tiled diffusion and tiled decoding would cut the torus, so they are off for this call; run on
+@@ -2093,7 +2099,7 @@ extension LocalImageGenerator {
+         graph: graph, tokenizer: tokenizerV2, text: text, negativeText: negativeText,
+         paddingToken: 0, addSpecialTokens: true, conditionalLength: 1024, modifier: .clipL,
+         potentials: potentials)
+-    case .seedvr2_3b, .seedvr2_7b:
++    case .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+       return tokenize(
+         graph: graph, tokenizer: tokenizerV1, text: text, negativeText: negativeText,
+         paddingToken: nil, addSpecialTokens: true, conditionalLength: 768, modifier: .clipL,
+@@ -3939,7 +3945,7 @@ extension LocalImageGenerator {
+         fatalError()
+       case .ltx2, .ltx2_3:
+         fatalError()
+-      case .auraflow, .flux1, .kandinsky21, .pixart, .hunyuanVideo, .seedvr2_3b, .seedvr2_7b,
++      case .auraflow, .flux1, .kandinsky21, .pixart, .hunyuanVideo, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4, .minimaxH3, .minimaxH3Image:
+         break
+       }
+@@ -4015,7 +4021,7 @@ extension LocalImageGenerator {
+       else { return (nil, []) }
+       switch version {
+       case .v1, .v2, .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
+-        .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .seedvr2_3b, .seedvr2_7b:
++        .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         return (Functional.averagePool(depth, filterSize: [8, 8], hint: Hint(stride: [8, 8])), [])
+       case .flux1:
+         let graph = depth.graph
+@@ -4056,7 +4062,7 @@ extension LocalImageGenerator {
+         .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage,
+         .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3,
+         .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         return (nil, [])
+       case .flux1:
+@@ -4083,7 +4089,7 @@ extension LocalImageGenerator {
+         .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+         .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .cosmos2_5_2b,
+         .cosmos2_5_2_9b, .seedvr2_3b,
+-        .seedvr2_7b, .ideogram4, .minimaxH3:
++        .seedvr2_7b, .kandinskySR, .ideogram4, .minimaxH3:
+         return (nil, [])
+       case .krea2, .mingImage:
+         // Krea 2 edit LoRAs read the source image(s) as clean latents with the target's grid: the
+@@ -4292,7 +4298,7 @@ extension LocalImageGenerator {
+         .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux1, .qwenImage, .qwenImage2_1,
+         .cosmos2_5_2b, .cosmos2_5_2_9b, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+         .mossImage, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4, .krea2,
+         .minimaxH3, .minimaxH3Image:
+         return x
+@@ -4316,7 +4322,7 @@ extension LocalImageGenerator {
+       .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux2,
+       .flux2_9b, .flux2_4b,
+       .flux3_5b, .fibo2, .mossImage,
+-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+       return false
+     case .svdI2v:
+       return true
+@@ -4334,7 +4340,7 @@ extension LocalImageGenerator {
+       .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .flux1, .hiDreamI1,
+       .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b,
+       .zImage, .mingImage, .ernieImage, .flux2,
+-      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .seedvr2_3b, .seedvr2_7b, .ideogram4,
++      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4,
+       .krea2,
+       .minimaxH3Image:
+       return (1, image, nil)
+@@ -4440,7 +4446,7 @@ extension LocalImageGenerator {
+       .cosmos2_5_2b, .cosmos2_5_2_9b, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase,
+       .sdxlRefiner, .ssd1b,
+       .svdI2v, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .zImage, .mingImage, .ernieImage, .flux2,
+-      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4, .krea2,
+       .minimaxH3, .minimaxH3Image:
+       return (batchSize, 0)
+@@ -4527,6 +4533,9 @@ extension LocalImageGenerator {
+       fatalError()
+     case .ltx2, .ltx2_3, .minimaxH3, .minimaxH3Image:
+       fatalError()
++    case .kandinskySR:
++      // Runs through generateKandinskySR, never the sampler.
++      fatalError()
+     }
+   }
+ 
+@@ -4952,7 +4961,7 @@ extension LocalImageGenerator {
+         firstPassAudioHeight = 0
+       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+         .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .seedvr2_3b,
+-        .seedvr2_7b, .krea2,
++        .seedvr2_7b, .kandinskySR, .krea2,
+         .longcatVideoAvatar1_5:
+         firstPassChannels = 16
+         firstPassScaleFactor = 8
+@@ -5220,7 +5229,7 @@ extension LocalImageGenerator {
+         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
+         .mossImage,
+-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+         break
+       }
+       if modifier == .inpainting || modifier == .editing || modifier == .double {
+@@ -5790,7 +5799,7 @@ extension LocalImageGenerator {
+           channels = 64
+         case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+           .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .seedvr2_3b,
+-          .seedvr2_7b, .krea2,
++          .seedvr2_7b, .kandinskySR, .krea2,
+           .longcatVideoAvatar1_5:
+           channels = 16
+         case .hiDreamO1:
+@@ -6362,7 +6371,7 @@ extension LocalImageGenerator {
+         audioHeight = 0
+       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+         .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .seedvr2_3b,
+-        .seedvr2_7b, .krea2,
++        .seedvr2_7b, .kandinskySR, .krea2,
+         .longcatVideoAvatar1_5:
+         channels = 16
+         startScaleFactor = 8
+@@ -6599,7 +6608,7 @@ extension LocalImageGenerator {
+         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
+         .mossImage,
+-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+         break
+       }
+       let imageSize: Int
+@@ -7783,7 +7792,7 @@ extension LocalImageGenerator {
+         audioHeight = 0
+       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+         .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .seedvr2_3b,
+-        .seedvr2_7b, .krea2,
++        .seedvr2_7b, .kandinskySR, .krea2,
+         .longcatVideoAvatar1_5:
+         channels = 16
+         startScaleFactor = 8
+@@ -8099,7 +8108,7 @@ extension LocalImageGenerator {
+         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
+         .mossImage,
+-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+         break
+       }
+       let imageSize: Int
+@@ -8759,7 +8768,7 @@ extension LocalImageGenerator {
+         audioHeight = 0
+       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+         .hiDreamI1, .qwenImage, .cosmos2_5_2_9b, .cosmos2_5_2b, .zImage, .mingImage, .seedvr2_3b,
+-        .seedvr2_7b, .krea2,
++        .seedvr2_7b, .kandinskySR, .krea2,
+         .longcatVideoAvatar1_5:
+         channels = 16
+         startScaleFactor = 8
+@@ -9074,7 +9083,7 @@ extension LocalImageGenerator {
+         .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .mingImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
+         .mossImage,
+-        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+         break
+       }
+       let imageSize: Int
+@@ -9715,3 +9724,129 @@ extension LocalImageGenerator {
+     }
+   }
+ }
++
++extension LocalImageGenerator {
++  /// Kandinsky ImageSR 2.0 (`KandinskySRGenerator`): the start image arrives at the target size and is restored in
++  /// 1024 px tiles, one DiT step each, with `strength` read as the baked timestep t (not as a denoising strength).
++  /// No prompt, no sampler, no LoRA or control; the mask is ignored. Progress is `.sampling(tile)`.
++  private func generateKandinskySR(
++    _ image: Tensor<FloatType>?, scaleFactor imageScaleFactor: Int, mask: Tensor<UInt8>?,
++    file: String, configuration: GenerationConfiguration,
++    cancellation: (@escaping () -> Void) -> Void,
++    feedback:
++      @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) -> Bool
++  ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
++    guard let image else {
++      FileHandle.standardError.write(
++        Data("Kandinsky ImageSR needs a start image: it only restores or upscales.\n".utf8))
++      return (nil, nil, 1)
++    }
++    // The gRPC server refuses this before calling (so the client sees the message); other callers see it here.
++    do {
++      _ = try KandinskySRTimesteps.index(forStrength: configuration.strength)
++    } catch {
++      FileHandle.standardError.write(Data("\(error)\n".utf8))
++      return (nil, nil, 1)
++    }
++    if mask != nil {
++      FileHandle.standardError.write(Data("Kandinsky ImageSR ignores the mask.\n".utf8))
++    }
++    let reference = downscaleImage(image, scaleFactor: imageScaleFactor)
++    let shape = reference.shape
++    let height = shape[1]
++    let width = shape[2]
++    let total = KandinskySRTiling.tileCount(width: width, height: height)
++    var signposts = Set<ImageGeneratorSignpost>([.imageEncoded, .sampling(total), .imageDecoded])
++    if let faceRestoration = configuration.faceRestoration,
++      EverythingZoo.isModelDownloaded(faceRestoration)
++        && EverythingZoo.isModelDownloaded(EverythingZoo.parsenetForModel(faceRestoration))
++    {
++      signposts.insert(.faceRestored)
++    }
++    if let upscaler = configuration.upscaler, UpscalerZoo.isModelDownloaded(upscaler) {
++      signposts.insert(.imageUpscaled)
++    }
++    if !DeviceCapability.isMemoryMapBufferSupported {
++      DynamicGraph.flags.insert(.disableMmapMTLBuffer)
++    }
++    let isMFAEnabled = DeviceCapability.isMFAEnabled.load(ordering: .acquiring) > 0
++    if !isMFAEnabled {
++      DynamicGraph.flags.insert(.disableMFA)
++    } else {
++      DynamicGraph.flags.remove(.disableMFA)
++      if !DeviceCapability.isMFAGEMMFaster {
++        DynamicGraph.flags.insert(.disableMFAGEMM)
++      }
++      if !DeviceCapability.isMFAAttentionFaster {
++        DynamicGraph.flags.insert(.disableMFAAttention)
++      }
++    }
++    // One 1024 px tile is the unit of work for every model in this path.
++    let tileScale = DeviceCapability.Scale(widthScale: 16, heightScale: 16)
++    let externalOnDemand = modelPreloader.externalOnDemand(
++      version: .kandinskySR, scale: tileScale, variant: .unet, injectedControls: 0,
++      is8BitModel: ModelZoo.is8BitModel(file))
++    let vaeExternalOnDemand = modelPreloader.externalOnDemand(
++      version: .kandinskySR, scale: tileScale, variant: .autoencoder, injectedControls: 0)
++    let autoencoderFile =
++      ModelZoo.autoencoderForModel(file).flatMap { ModelZoo.isModelDownloaded($0) ? $0 : nil }
++      ?? "flux_1_vae_f16.ckpt"
++    // Whole 1024 px tiles: the VAE never tiles inside them.
++    let untiled = TiledConfiguration(
++      isEnabled: false, tileSize: .init(width: 16, height: 16), tileOverlap: 2)
++    let firstStage = FirstStage<FloatType>(
++      filePath: ModelZoo.filePathForModelDownloaded(autoencoderFile), version: .kandinskySR,
++      latentsScaling: ModelZoo.latentsScalingForModel(file),
++      highPrecisionKeysAndValues: ModelZoo.isHighPrecisionAutoencoderForModel(file),
++      highPrecisionFallback: DeviceCapability.isHighPrecisionVAEFallbackEnabled(scale: tileScale),
++      tiledDecoding: untiled, tiledDiffusion: untiled, externalOnDemand: vaeExternalOnDemand,
++      usesFlashAttention: isMFAEnabled, alternativeFilePath: nil, alternativeDecoderVersion: nil,
++      deviceProperties: DeviceCapability.deviceProperties)
++    let cancelled = KandinskySRCancellation()
++    cancellation { cancelled.cancel() }
++    let graph = DynamicGraph()
++    let ditFilePath = ModelZoo.filePathForModelDownloaded(file)
++    if externalOnDemand {
++      TensorData.makeExternalData(for: ditFilePath, graph: graph)
++    }
++    if vaeExternalOnDemand {
++      TensorData.makeExternalData(
++        for: ModelZoo.filePathForModelDownloaded(autoencoderFile), graph: graph)
++    }
++    return graph.withNoGrad { () -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) in
++      let result: Tensor<FloatType>
++      do {
++        let generator = try KandinskySRGenerator.load(
++          graph: graph, ditFilePath: ditFilePath, firstStage: firstStage,
++          externalOnDemand: externalOnDemand)
++        // Pixels in 0…1 for the generator; the engine's images are −1…1.
++        let input = (graph.variable(reference.toGPU(0)) + 1) * 0.5
++        guard feedback(.imageEncoded, signposts, nil) else { return (nil, nil, 1) }
++        var stopped = false
++        result = try generator.run(
++          image: input.rawValue.toCPU(), strength: configuration.strength,
++          cancelled: { stopped || cancelled.isCancelled },
++          progress: { done, _ in
++            if !feedback(.sampling(done), signposts, nil) { stopped = true }
++          })
++      } catch {
++        if !(error is CancellationError) {
++          FileHandle.standardError.write(Data("Kandinsky ImageSR: \(error)\n".utf8))
++        }
++        return (nil, nil, 1)
++      }
++      var output = graph.variable(result.toGPU(0)) * 2 - 1
++      guard feedback(.imageDecoded, signposts, nil) else { return (nil, nil, 1) }
++      output = faceRestoreImage(output, configuration: configuration)
++      if signposts.contains(.faceRestored) {
++        guard feedback(.faceRestored, signposts, nil) else { return (nil, nil, 1) }
++      }
++      let (final, scaleFactor) = upscaleImageAndToCPU(
++        output, configuration: configuration, colorCalibrationReference: reference)
++      if signposts.contains(.imageUpscaled) {
++        let _ = feedback(.imageUpscaled, signposts, nil)
++      }
++      return ([final], nil, scaleFactor)
++    }
++  }
++}
+diff --git a/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift b/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
+index 26204a5..202bb41 100644
+--- a/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
++++ b/Libraries/LocalImageGenerator/Sources/ModelPreloader.swift
+@@ -556,7 +556,7 @@ extension ModelPreloader {
+       .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux2,
+       .flux2_9b, .flux2_4b,
+       .flux3_5b, .fibo2, .mossImage,
+-      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
++      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+       .minimaxH3, .minimaxH3Image:
+       fatalError()
+     }
+@@ -789,7 +789,7 @@ extension ModelPreloader {
+           .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+           .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage,
+           .ernieImage, .flux2,
+-          .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++          .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+           .ideogram4,
+           .krea2,
+           .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+@@ -836,7 +836,7 @@ extension ModelPreloader {
+                     .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage,
+                     .ltx2, .ltx2_3,
+                     .seedvr2_3b,
+-                    .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++                    .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+                     fatalError()
+                   }
+                   return loader.mergeLoRA(
+@@ -884,7 +884,7 @@ extension ModelPreloader {
+                   .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2,
+                   .ltx2_3,
+                   .seedvr2_3b,
+-                  .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++                  .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+                   fatalError()
+                 }
+                 return .continue(name)
+@@ -1192,7 +1192,7 @@ extension ModelPreloader {
+             .hiDreamI1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b,
+             .wan22_5b, .zImage, .mingImage, .ernieImage,
+             .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b,
+-            .seedvr2_7b,
++            .seedvr2_7b, .kandinskySR,
+             .ideogram4,
+             .krea2, .longcatVideoAvatar1_5:
+             return DeviceCapability.isLowPerformance
+@@ -1440,7 +1440,7 @@ extension ModelPreloader {
+     case .auraflow, .flux1, .hiDreamI1, .hiDreamO1, .hunyuanVideo, .sd3, .sd3Large, .wan21_14b,
+       .wan21_1_3b, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b,
+       .zImage, .mingImage, .ernieImage,
+-      .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++      .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4,
+       .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+diff --git a/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift b/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+new file mode 100644
+index 0000000..4324698
+--- /dev/null
++++ b/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+@@ -0,0 +1,214 @@
++import Diffusion
++import NNC
++import XCTest
++
++@testable import LocalImageGenerator
++
++final class KandinskySRGeneratorTests: XCTestCase {
++  /// A pattern whose values (multiples of 1/16 in 0...1) are exact in Float16, so tiles and output compare exactly.
++  private static func pattern(_ x: Int, _ y: Int, _ c: Int) -> Float {
++    return Float((x * 3 + y * 5 + c * 7) % 17) / 16
++  }
++
++  private static func image(width: Int, height: Int) -> Tensor<FloatType> {
++    var values = [FloatType](repeating: 0, count: width * height * 3)
++    for y in 0..<height {
++      for x in 0..<width {
++        for c in 0..<3 { values[(y * width + x) * 3 + c] = FloatType(pattern(x, y, c)) }
++      }
++    }
++    return Tensor<FloatType>(values, .CPU, .NHWC(1, height, width, 3))
++  }
++
++  private static func floats(_ tensor: Tensor<Float>) -> [Float] {
++    let count = tensor.shape.reduce(1, *)
++    return tensor.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(count)) }
++  }
++
++  private static func floats(_ tensor: Tensor<FloatType>) -> [Float] {
++    let count = tensor.shape.reduce(1, *)
++    return tensor.withUnsafeBytes { $0.bindMemory(to: FloatType.self).prefix(count).map { Float($0) } }
++  }
++
++  private static func constant(_ value: Float, _ shape: TensorShape) -> Tensor<Float> {
++    return Tensor<Float>(
++      [Float](repeating: value, count: shape.reduce(1, *)), .CPU, .NHWC(shape[0], shape[1], shape[2], shape[3]))
++  }
++
++  /// A fake VAE/DiT pair: encode remembers the tile it was given, the DiT predicts zero, decode returns the remembered
++  /// tile. The output must then be the input itself, wherever the tiles fall and however they overlap.
++  private final class EchoPipeline {
++    var tiles = [Tensor<Float>]()
++    var decodes = 0
++    var ditIndices = [Int]()
++    var generator: KandinskySRGenerator {
++      return KandinskySRGenerator(
++        encode: { [unowned self] tile in
++          self.tiles.append(tile)
++          return KandinskySRGeneratorTests.constant(0, [1, 128, 128, 16])
++        },
++        dit: { [unowned self] _, index in
++          self.ditIndices.append(index)
++          return KandinskySRGeneratorTests.constant(0, [1, 128, 128, 16])
++        },
++        decode: { [unowned self] _ in
++          defer { self.decodes += 1 }
++          return self.tiles[self.decodes]
++        })
++    }
++  }
++
++  private func check(
++    width: Int, height: Int, expectedTiles: Int, file: StaticString = #filePath, line: UInt = #line
++  ) throws {
++    let pipeline = EchoPipeline()
++    var progress = [(Int, Int)]()
++    let output = try pipeline.generator.run(
++      image: Self.image(width: width, height: height), strength: 0.15, cancelled: { false },
++      progress: { progress.append(($0, $1)) })
++    XCTAssertEqual(Array(output.shape), [1, height, width, 3], file: file, line: line)
++    // Tile positions are exactly the official ones over the replicate-padded image.
++    let tops = KandinskySRTiling.positions(
++      length: KandinskySRTiling.paddedLength(height, tile: 1024), tile: 1024, stride: 768)
++    let lefts = KandinskySRTiling.positions(
++      length: KandinskySRTiling.paddedLength(width, tile: 1024), tile: 1024, stride: 768)
++    XCTAssertEqual(tops.count * lefts.count, expectedTiles, file: file, line: line)
++    // The count the signposts and the compute-unit estimate use.
++    XCTAssertEqual(
++      KandinskySRTiling.tileCount(width: width, height: height), expectedTiles, file: file, line: line)
++    XCTAssertEqual(pipeline.tiles.count, expectedTiles, file: file, line: line)
++    XCTAssertEqual(pipeline.ditIndices, Array(repeating: 12, count: expectedTiles), file: file, line: line)
++    XCTAssertEqual(progress.map { $0.0 }, Array(1...expectedTiles), file: file, line: line)
++    XCTAssertEqual(progress.map { $0.1 }, Array(repeating: expectedTiles, count: expectedTiles), file: file, line: line)
++    for (k, tile) in pipeline.tiles.enumerated() {
++      XCTAssertEqual(Array(tile.shape), [1, 1024, 1024, 3], file: file, line: line)
++      let top = tops[k / lefts.count]
++      let left = lefts[k % lefts.count]
++      let values = Self.floats(tile)
++      // The VAE gets pixels in -1...1; outside the image the last row / column repeats.
++      for y in Swift.stride(from: 0, to: 1024, by: 37) + [1023] {
++        for x in Swift.stride(from: 0, to: 1024, by: 41) + [1023] {
++          for c in 0..<3 {
++            let expected =
++              Self.pattern(min(left + x, width - 1), min(top + y, height - 1), c) * 2 - 1
++            let found = values[(y * 1024 + x) * 3 + c]
++            if found != expected {
++              XCTFail(
++                "tile \(k) at (\(top), \(left)) pixel (\(y), \(x), \(c)): \(found) != \(expected)",
++                file: file, line: line)
++              return
++            }
++          }
++        }
++      }
++    }
++    // Echoed tiles blend back into the input exactly: every pixel has weight > 0, no seam, no padding.
++    let out = Self.floats(output)
++    var worst: Float = 0
++    for y in 0..<height {
++      for x in 0..<width {
++        for c in 0..<3 {
++          let d = abs(out[(y * width + x) * 3 + c] - Self.pattern(x, y, c))
++          worst = d.isNaN ? .infinity : max(worst, d)
++        }
++      }
++    }
++    XCTAssertLessThan(worst, 1e-3, "\(width)x\(height)", file: file, line: line)
++  }
++
++  func testPlanCoversTheImageAndStopsOnCancel() throws {
++    // 1500 px on both sides: positions [0, 476] per axis, 4 tiles.
++    try check(width: 1500, height: 1500, expectedTiles: 4)
++    // 1500×1000: the height pads to one tile, so 2 tiles side by side.
++    try check(width: 1500, height: 1000, expectedTiles: 2)
++    // Smaller than one tile on both sides: padded to 1024, cropped back to 700×500.
++    try check(width: 700, height: 500, expectedTiles: 1)
++    // Not a multiple of 16 or of the stride.
++    try check(width: 1000, height: 777, expectedTiles: 1)
++
++    // Cancelled after the first tile: the second tile is never encoded.
++    let pipeline = EchoPipeline()
++    var progress = [(Int, Int)]()
++    XCTAssertThrowsError(
++      try pipeline.generator.run(
++        image: Self.image(width: 1500, height: 1500), strength: 0.15,
++        cancelled: { !progress.isEmpty }, progress: { progress.append(($0, $1)) })
++    ) { error in
++      XCTAssertTrue(error is CancellationError, "\(error)")
++    }
++    XCTAssertEqual(pipeline.tiles.count, 1)
++    XCTAssertEqual(pipeline.decodes, 1)
++    XCTAssertEqual(progress.map { $0.0 }, [1])
++    XCTAssertEqual(progress.map { $0.1 }, [4])
++  }
++
++  func testTileMathFollowsTheOfficialOrder() throws {
++    // encode gives the VAE mode 2; lq = 2·0.3611; the DiT predicts 4; corrected = lq − t·4; decode gets corrected/0.3611.
++    var ditInputs = [Float]()
++    var ditIndices = [Int]()
++    var decodeInputs = [Float]()
++    let generator = KandinskySRGenerator(
++      encode: { _ in Self.constant(2, [1, 128, 128, 16]) },
++      dit: { lq, index in
++        ditInputs.append(Self.floats(lq)[0])
++        ditIndices.append(index)
++        return Self.constant(4, [1, 128, 128, 16])
++      },
++      decode: { latent in
++        decodeInputs.append(Self.floats(latent)[0])
++        // Above 1: the generator must clamp to -1...1 before mapping to 0...1.
++        return Self.constant(1.5, [1, 1024, 1024, 3])
++      })
++    let output = try generator.run(
++      image: Self.image(width: 1024, height: 1024), strength: 0.05, cancelled: { false },
++      progress: { _, _ in })
++    XCTAssertEqual(ditIndices, [6])
++    XCTAssertEqual(ditInputs.count, 1)
++    XCTAssertEqual(ditInputs[0], 2 * 0.3611, accuracy: 1e-6)
++    XCTAssertEqual(decodeInputs.count, 1)
++    XCTAssertEqual(decodeInputs[0], (2 * 0.3611 - 0.05 * 4) / 0.3611, accuracy: 1e-5)
++    let out = Self.floats(output)
++    XCTAssertEqual(out.min(), 1)
++    XCTAssertEqual(out.max(), 1)
++  }
++
++  func testUnbakedStrengthIsRefusedBeforeAnyWork() {
++    var calls = 0
++    let generator = KandinskySRGenerator(
++      encode: { _ in
++        calls += 1
++        return Self.constant(0, [1, 128, 128, 16])
++      },
++      dit: { _, _ in
++        calls += 1
++        return Self.constant(0, [1, 128, 128, 16])
++      },
++      decode: { _ in
++        calls += 1
++        return Self.constant(0, [1, 1024, 1024, 3])
++      })
++    XCTAssertThrowsError(
++      try generator.run(
++        image: Self.image(width: 64, height: 64), strength: 0.5, cancelled: { false },
++        progress: { _, _ in })
++    ) { error in
++      guard let error = error as? KandinskySRError else {
++        return XCTFail("unexpected \(error)")
++      }
++      XCTAssertTrue(error.description.contains("0.005"), error.description)
++      XCTAssertTrue(error.description.contains("0.38"), error.description)
++    }
++    XCTAssertEqual(calls, 0)
++  }
++
++  func testAWrongClosureShapeIsAnErrorNotACrash() {
++    let generator = KandinskySRGenerator(
++      encode: { _ in Self.constant(0, [1, 64, 64, 16]) },
++      dit: { _, _ in Self.constant(0, [1, 128, 128, 16]) },
++      decode: { _ in Self.constant(0, [1, 1024, 1024, 3]) })
++    XCTAssertThrowsError(
++      try generator.run(
++        image: Self.image(width: 64, height: 64), strength: 0.05, cancelled: { false },
++        progress: { _, _ in }))
++  }
++}
+diff --git a/Libraries/ModelOp/Sources/ControlNetImporter.swift b/Libraries/ModelOp/Sources/ControlNetImporter.swift
+index 259b11a..e8abc8b 100644
+--- a/Libraries/ModelOp/Sources/ControlNetImporter.swift
++++ b/Libraries/ModelOp/Sources/ControlNetImporter.swift
+@@ -270,7 +270,7 @@ public final class ControlNetImporter {
+       .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
+       .hiDreamO1, .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+       .ernieImage, .flux2,
+-      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4, .krea2:
+       fatalError()
+     }
+@@ -371,7 +371,7 @@ public final class ControlNetImporter {
+       .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
+       .hiDreamO1, .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+       .ernieImage, .flux2,
+-      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++      .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4, .krea2:
+       fatalError()
+     }
+@@ -425,7 +425,7 @@ public final class ControlNetImporter {
+           .cosmos2_5_2_9b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+           .mossImage, .mingImage, .ltx2, .ltx2_3,
+           .seedvr2_3b,
+-          .seedvr2_7b, .ideogram4, .krea2:
++          .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+           fatalError()
+         }
+         store.removeAll()
+diff --git a/Libraries/ModelOp/Sources/LoRAExporter.swift b/Libraries/ModelOp/Sources/LoRAExporter.swift
+index 9c1850e..0222df1 100644
+--- a/Libraries/ModelOp/Sources/LoRAExporter.swift
++++ b/Libraries/ModelOp/Sources/LoRAExporter.swift
+@@ -154,7 +154,7 @@ public enum LoRAExporter {
+       textualInversionExport = ("string_to_param_mistral3", "mistral3")
+     case .flux2:
+       fatalError()
+-    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+       fatalError()
+     case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB:
+       fatalError()
+@@ -196,7 +196,7 @@ public enum LoRAExporter {
+       .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+       .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+       .ernieImage, .flux2, .flux2_9b,
+-      .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4,
++      .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4,
+       .krea2:
+       textEncoderKeys = []
+       textEncoderKeysMapping = [:]
+diff --git a/Libraries/ModelOp/Sources/LoRAImporter.swift b/Libraries/ModelOp/Sources/LoRAImporter.swift
+index 8daf580..a027dca 100644
+--- a/Libraries/ModelOp/Sources/LoRAImporter.swift
++++ b/Libraries/ModelOp/Sources/LoRAImporter.swift
+@@ -284,7 +284,7 @@ public enum LoRAImporter {
+     case .auraflow:
+       fatalError()
+     case .v1, .v2, .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b,
+-      .seedvr2_7b:
++      .seedvr2_7b, .kandinskySR:
+       fatalError()
+     case .ssd1b:
+       (unet, _, unetMapper) = UNetXL(
+@@ -387,7 +387,7 @@ public enum LoRAImporter {
+       case .krea2:
+         inputDim = 16
+         conditionalLength = 6144
+-      case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b, .seedvr2_7b:
++      case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         fatalError()
+       }
+       let crossattn: [DynamicGraph.AnyTensor]
+@@ -746,7 +746,7 @@ public enum LoRAImporter {
+       case .auraflow:
+         fatalError()
+       case .v1, .v2, .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b,
+-        .seedvr2_7b:
++        .seedvr2_7b, .kandinskySR:
+         fatalError()
+       }
+       unetFixed.compile(inputs: crossattn)
+@@ -800,7 +800,7 @@ public enum LoRAImporter {
+         .ltx2_3,
+         .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+         vectors = []
+-      case .kandinsky21, .v1, .v2, .seedvr2_3b, .seedvr2_7b:
++      case .kandinsky21, .v1, .v2, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         fatalError()
+       }
+       switch version {
+@@ -1117,7 +1117,7 @@ public enum LoRAImporter {
+             graph.variable(.CPU, .HWC(1, 1, 6_144), of: FloatType.self)
+           }
+         precondition(cArr[1].shape[1] == textLength + imageLength)
+-      case .kandinsky21, .v1, .v2, .seedvr2_3b, .seedvr2_7b:
++      case .kandinsky21, .v1, .v2, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         fatalError()
+       }
+       var inputs: [DynamicGraph.AnyTensor] = [xTensor] + (tEmb.map { [$0] } ?? []) + cArr
+@@ -1745,7 +1745,7 @@ public enum LoRAImporter {
+     case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage:
+       textModelMapping1 = [:]
+       textModelMapping2 = [:]
+-    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
++    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+       textModelMapping1 = [:]
+       textModelMapping2 = [:]
+     case .auraflow:
+@@ -2134,7 +2134,7 @@ public enum LoRAImporter {
+             didImportTIEmbedding = true
+           }
+         }
+-      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+         if let tensorDescGemma3 = stateDict["gemma3"] {
+           try archive.with(tensorDescGemma3) {
+             let tensor = Tensor<FloatType>(from: $0)
+@@ -2189,7 +2189,7 @@ public enum LoRAImporter {
+         .wan22_5b, .zImage,
+         .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3,
+         .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+         modelPrefix = "dit"
+         modelPrefixFixed = "dit"
+diff --git a/Libraries/ModelOp/Sources/ModelImporter.swift b/Libraries/ModelOp/Sources/ModelImporter.swift
+index 584724b..24e5743 100644
+--- a/Libraries/ModelOp/Sources/ModelImporter.swift
++++ b/Libraries/ModelOp/Sources/ModelImporter.swift
+@@ -689,7 +689,7 @@ public final class ModelImporter {
+         throw Error.noTextEncoder
+       case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage:
+         throw Error.noTextEncoder
+-      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
++      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+         throw Error.noTextEncoder
+       case .kandinsky21:
+         fatalError()
+@@ -766,7 +766,7 @@ public final class ModelImporter {
+             .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+             .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage,
+             .ernieImage, .flux2,
+-            .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++            .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+             .ideogram4,
+             .krea2:
+             fatalError()
+@@ -814,7 +814,7 @@ public final class ModelImporter {
+               .cosmos2_5_2_9b, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+               .flux3_5b, .fibo2, .mossImage, .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b,
++              .seedvr2_7b, .kandinskySR,
+               .ideogram4, .krea2:
+               fatalError()
+             }
+@@ -999,7 +999,7 @@ public final class ModelImporter {
+     case .krea2:
+       conditionalLength = 2560
+       batchSize = 1
+-    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b:
++    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+       fatalError()
+     case .kandinsky21, .wurstchenStageB:
+       fatalError()
+@@ -1098,7 +1098,7 @@ public final class ModelImporter {
+           .flux2_4b, .flux3_5b, .fibo2,
+           .mossImage,
+           .ltx2,
+-          .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++          .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+           vectors = []
+         case .kandinsky21, .v1, .v2:
+           fatalError()
+@@ -1345,7 +1345,7 @@ public final class ModelImporter {
+           + (0..<(34 * 4 + 1)).map { _ in
+             graph.variable(.CPU, .WC(1, 4_608), of: FloatType.self)
+           }
+-      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b:
++      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         fatalError()
+       case .kandinsky21, .v1, .v2:
+         break
+@@ -1674,7 +1674,7 @@ public final class ModelImporter {
+             prefix: "dit",
+             mapping: textFusionMapper(isDiffusersFormat ? .diffusers : .generativeModels)
+           ))
+-      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b:
++      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         fatalError()
+       case .kandinsky21, .wurstchenStageB:
+         fatalError()
+@@ -1902,7 +1902,7 @@ public final class ModelImporter {
+             ).reshaped(.HWC(1, 1, 256))),
+         ]
+         tEmb = nil
+-      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b:
++      case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+         fatalError()
+       case .v1, .v2, .kandinsky21, .wurstchenStageB:
+         crossattn = []
+@@ -2226,7 +2226,7 @@ public final class ModelImporter {
+             UNetMappingFixed = unetFixedMapper(isDiffusersFormat ? .diffusers : .generativeModels)
+             modelPrefix = "dit"
+             modelPrefixFixed = "dit"
+-          case .v1, .v2, .kandinsky21, .wurstchenStageB, .seedvr2_3b, .seedvr2_7b, .minimaxH3Image:
++          case .v1, .v2, .kandinsky21, .wurstchenStageB, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .minimaxH3Image:
+             fatalError()
+           }
+           func reverseMapping(original: ModelWeightMapping) -> [String: [String]] {
+@@ -2664,7 +2664,7 @@ public final class ModelImporter {
+           if $0.keys.count != 581 {
+             throw Error.tensorWritesFailed
+           }
+-        case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b:
++        case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+           fatalError()
+         case .kandinsky21, .wurstchenStageB:
+           fatalError()
+@@ -2958,7 +2958,7 @@ extension ModelImporter {
+       textEncoder = fileNames.first {
+         $0.hasSuffix("_gemma_3_12b_it_qat_q8p.ckpt")
+       }
+-    case .seedvr2_3b, .seedvr2_7b:
++    case .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+       textEncoder = nil
+     case .ideogram4:
+       textEncoder = fileNames.first {
+@@ -3382,7 +3382,7 @@ extension ModelImporter {
+       }
+       // For FLUX.2, the hires fix trigger scale is 2 of the finetune scale.
+       specification.hiresFixScale = finetuneScale * 2
+-    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .minimaxH3Image:
++    case .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .minimaxH3Image:
+       fatalError()
+     case .kandinsky21, .wurstchenStageB:
+       fatalError()
+diff --git a/Libraries/ModelZoo/Sources/ComputeUnits.swift b/Libraries/ModelZoo/Sources/ComputeUnits.swift
+index d9b6ba5..95f544c 100644
+--- a/Libraries/ModelZoo/Sources/ComputeUnits.swift
++++ b/Libraries/ModelZoo/Sources/ComputeUnits.swift
+@@ -101,6 +101,9 @@ public enum ComputeUnits {
+       .hiDreamO1,
+       .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3Image:
+       return (max(1, Int(configuration.batchSize)) * cfgChannels, 1)
++    case .kandinskySR:
++      // One image, no CFG: the tile count is applied in the instruction count.
++      return (1, 1)
+     case .svdI2v:
+       return (cfgChannels, max(1, Int(configuration.numFrames)))
+     case .hunyuanVideo:
+@@ -157,6 +160,9 @@ public enum ComputeUnits {
+       return 128
+     case .seedvr2_3b, .seedvr2_7b:
+       return 77
++    case .kandinskySR:
++      // Prompt-free: the text tokens are baked into the tables.
++      return 0
+     case .hiDreamI1:
+       return 128
+     default:
+@@ -508,6 +514,15 @@ public enum ComputeUnits {
+         channels: configuration.hiddenSize, layers: configuration.layers,
+         intermediateSize: configuration.mlpHiddenSize)
+       return (main: mainCount * batchSize, fixed: 0)
++    case .kandinskySR:
++      // Every 1024 px tile (128×128 latent, 4096 tokens, no text) runs the 50-block self-attention DiT once.
++      let tile = KandinskySRTiling.tile
++      let tiles = KandinskySRTiling.tileCount(width: startWidth * 8, height: startHeight * 8)
++      let full = KandinskySRConfiguration.full
++      let mainCount = ErnieImageInstructionCount(
++        batchSize: 1, height: tile / 8, width: tile / 8, textLength: 0, channels: full.modelDim,
++        layers: full.blocks, intermediateSize: full.ffDim)
++      return (main: mainCount * tiles, fixed: 0)
+     case .cosmos2_5_2b, .cosmos2_5_2_9b:
+       let layers = context.modelVersion == .cosmos2_5_2_9b ? 40 : 28
+       let mainCount = ZImageInstructionCount(
+diff --git a/Libraries/ModelZoo/Sources/LoRAZoo.swift b/Libraries/ModelZoo/Sources/LoRAZoo.swift
+index 56bb074..5f08386 100644
+--- a/Libraries/ModelZoo/Sources/LoRAZoo.swift
++++ b/Libraries/ModelZoo/Sources/LoRAZoo.swift
+@@ -464,6 +464,8 @@ public struct LoRAZoo: DownloadZoo {
+       return " (LTX-2.3)"
+     case .seedvr2_3b, .seedvr2_7b:
+       return " (SeedVR2)"
++    case .kandinskySR:
++      return " (Kandinsky ImageSR)"
+     case .ideogram4:
+       return " (Ideogram 4)"
+     case .krea2:
+diff --git a/Libraries/ModelZoo/Sources/ModelZoo.swift b/Libraries/ModelZoo/Sources/ModelZoo.swift
+index 15a54a9..e5ead7c 100644
+--- a/Libraries/ModelZoo/Sources/ModelZoo.swift
++++ b/Libraries/ModelZoo/Sources/ModelZoo.swift
+@@ -89,6 +89,8 @@ public struct ModelZoo: DownloadZoo {
+       return "LTX-2.3"
+     case .seedvr2_3b, .seedvr2_7b:
+       return "SeedVR2"
++    case .kandinskySR:
++      return "Kandinsky ImageSR"
+     case .ideogram4:
+       return "Ideogram 4"
+     case .krea2:
+@@ -1228,6 +1230,28 @@ public struct ModelZoo: DownloadZoo {
+       note:
+         "[SeedVR2 7B](https://huggingface.co/ByteDance-Seed/SeedVR2-7B) is the larger ByteDance Seed Apache 2.0-licensed one-step diffusion video restoration model. It uses adversarial post-training on real data and adaptive window attention for high-resolution restoration, targeting fast video enhancement from degraded inputs."
+     ),
++    // Kandinsky ImageSR 2.0: files from `ModelConverter --kandinsky-sr` and `QuantI8x -m kandinsky_sr`. One step,
++    // tiled by the generator (`KandinskySRGenerator`); `strength` carries the baked timestep t.
++    Specification(
++      name: "Kandinsky ImageSR 2.0", file: "kandinsky_image_sr_2_0_f16.ckpt", prefix: "",
++      version: .kandinskySR, defaultScale: 16, autoencoder: "flux_1_vae_f16.ckpt",
++      objective: .u(conditionScale: 1000),
++      noiseDiscretization: .rf(.init(sigmaMin: 0, sigmaMax: 1, conditionScale: 1_000)),
++      latentsScalingFactor: 0.3611,
++      note:
++        "[Kandinsky ImageSR 2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) is Kandinsky Lab's MIT-licensed (FLUX VAE: Apache 2.0) one-step, prompt-free image super-resolution model: an 8B self-attention DiT with its timestep and text conditioning baked into tables. The start image, already at the target size, is restored in 1024 px tiles; strength selects the baked timestep (0.005 to 0.38).",
++      huggingFaceLink: "kandinskylab/Kandinsky-ImageSR-2.0"
++    ),
++    Specification(
++      name: "Kandinsky ImageSR 2.0 (8-bit S)", file: "kandinsky_image_sr_2_0_i8x.ckpt", prefix: "",
++      version: .kandinskySR, defaultScale: 16, autoencoder: "flux_1_vae_f16.ckpt",
++      objective: .u(conditionScale: 1000),
++      noiseDiscretization: .rf(.init(sigmaMin: 0, sigmaMax: 1, conditionScale: 1_000)),
++      latentsScalingFactor: 0.3611,
++      note:
++        "[Kandinsky ImageSR 2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) is Kandinsky Lab's MIT-licensed (FLUX VAE: Apache 2.0) one-step, prompt-free image super-resolution model: an 8B self-attention DiT with its timestep and text conditioning baked into tables. The start image, already at the target size, is restored in 1024 px tiles; strength selects the baked timestep (0.005 to 0.38).",
++      huggingFaceLink: "kandinskylab/Kandinsky-ImageSR-2.0"
++    ),
+     Specification(
+       name: "Z Image Turbo 1.0", file: "z_image_turbo_1.0_q8p.ckpt", prefix: "",
+       version: .zImage, defaultScale: 16, textEncoder: "qwen_3_vl_4b_instruct_q8p.ckpt",
+@@ -2947,7 +2971,7 @@ public struct ModelZoo: DownloadZoo {
+     case .sd3, .sd3Large, .auraflow, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
+       .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .flux2, .flux2_9b, .flux2_4b,
+       .flux3_5b, .fibo2, .mossImage, .mingImage,
+-      .ltx2, .ltx2_3, .ernieImage, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
++      .ltx2, .ltx2_3, .ernieImage, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return .u(conditionScale: 1000)
+     }
+@@ -2966,7 +2990,8 @@ public struct ModelZoo: DownloadZoo {
+       .cosmos2_5_2_9b, .ltx2,
+       .ltx2_3,
+       .seedvr2_3b,
+-      .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++      .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3,
++      .minimaxH3Image:
+       return .timestep
+     case .svdI2v:
+       return .noise
+@@ -3003,7 +3028,7 @@ public struct ModelZoo: DownloadZoo {
+       .hiDreamO1, .qwenImage, .wan22_5b, .zImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+       .mossImage, .mingImage, .ltx2,
+       .ltx2_3,
+-      .ernieImage, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
++      .ernieImage, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return .rf(.init(sigmaMin: 0, sigmaMax: 1, conditionScale: 1_000))
+     }
+@@ -3027,7 +3052,7 @@ public struct ModelZoo: DownloadZoo {
+     case .hiDreamI1:
+       return 128
+     case .hiDreamO1, .hunyuanVideo, .qwenImage, .qwenImage2_1, .zImage, .ernieImage, .flux2,
+-      .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++      .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+       return 0
+     case .wan21_1_3b, .wan21_14b, .wan22_5b, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
+       .cosmos2_5_2_9b,
+@@ -3101,6 +3126,9 @@ public struct ModelZoo: DownloadZoo {
+       return (nil, nil, 8.0064, 0.0, nil, nil)
+     case .seedvr2_3b, .seedvr2_7b:
+       return (nil, nil, 0.9152, nil, nil, nil)
++    case .kandinskySR:
++      // FLUX VAE, but the official ImageSR pipeline uses only `scaling_factor`: no 0.1159 shift.
++      return (nil, nil, 0.3611, nil, nil, nil)
+     case .hunyuanVideo:
+       return (nil, nil, 0.476986, nil, nil, nil)
+     case .qwenImage2_1:
+@@ -3480,7 +3508,7 @@ public struct ModelZoo: DownloadZoo {
+       .cosmos2_5_2_9b, .ideogram4,
+       .krea2,
+       .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b:
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+       return nil
+     }
+   }
+@@ -3494,7 +3522,7 @@ public struct ModelZoo: DownloadZoo {
+       .wurstchenStageC, .wurstchenStageB, .sd3, .sd3Large, .flux1, .hiDreamI1, .hiDreamO1, .zImage,
+       .ernieImage, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .qwenImage, .qwenImage2_1, .wan22_5b,
+       .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .mingImage, .cosmos2_5_2b,
+-      .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b,
++      .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4,
+       .krea2:
+       return 24_000
+@@ -3566,7 +3594,7 @@ public struct ModelZoo: DownloadZoo {
+       .ernieImage,
+       .flux2, .flux2_9b,
+       .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .seedvr2_3b,
+-      .seedvr2_7b, .ideogram4, .krea2:
++      .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+       return 30
+     }
+   }
+@@ -3592,7 +3620,7 @@ public struct ModelZoo: DownloadZoo {
+         .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image,
+         .mossImage, .mingImage,
+         .cosmos2_5_2b, .cosmos2_5_2_9b,
+-        .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2,
++        .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .hiDreamO1, .ideogram4, .krea2,
+         .longcatVideoAvatar1_5:
+         return nil
+       case .minimaxH3:
+@@ -3719,6 +3747,9 @@ public struct ModelZoo: DownloadZoo {
+         return fileSize < 9 * 1_024 * 1_024 * 1_024
+       case .krea2:
+         return fileSize < 9 * 1_024 * 1_024 * 1_024
++      case .kandinskySR:
++        // FP16 7.99 GB, i8x 4.05 GB.
++        return fileSize < 6 * 1_024 * 1_024 * 1_024
+       case .minimaxH3, .minimaxH3Image:
+         return fileSize < 28 * 1_024 * 1_024 * 1_024
+       }
+@@ -3807,6 +3838,9 @@ public struct ModelZoo: DownloadZoo {
+         return fileSize < 18 * 1_024 * 1_024 * 1_024
+       case .krea2:
+         return fileSize < 13 * 1_024 * 1_024 * 1_024
++      case .kandinskySR:
++        // FP16 7.99 GB, i8x 4.05 GB.
++        return fileSize < 6 * 1_024 * 1_024 * 1_024
+       case .minimaxH3, .minimaxH3Image:
+         return fileSize < 36 * 1_024 * 1_024 * 1_024
+       }
+@@ -3955,7 +3989,7 @@ extension ModelZoo {
+       .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b,
+       .cosmos2_5_2_9b,
+       .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR, .hiDreamO1, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return false
+     case .sd3, .sd3Large, .sdxlBase, .sdxlRefiner, .v1, .v2, .flux1, .hunyuanVideo, .hiDreamI1,
+       .ssd1b, .kandinsky21, .wurstchenStageB, .wurstchenStageC:
+diff --git a/Libraries/ModelZoo/Sources/TextualInversionZoo.swift b/Libraries/ModelZoo/Sources/TextualInversionZoo.swift
+index 89e5eda..7aa084f 100644
+--- a/Libraries/ModelZoo/Sources/TextualInversionZoo.swift
++++ b/Libraries/ModelZoo/Sources/TextualInversionZoo.swift
+@@ -286,7 +286,7 @@ public struct TextualInversionZoo: DownloadZoo {
+       count = 1024
+     case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b,
+       .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage,
+-      .ernieImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
++      .ernieImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image, .mossImage, .mingImage:
+       fatalError()
+     }
+@@ -325,7 +325,7 @@ public struct TextualInversionZoo: DownloadZoo {
+         .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage,
+         .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .ltx2, .ltx2_3,
+         .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+       }
+diff --git a/Libraries/SwiftDiffusion/Sources/ControlModel.swift b/Libraries/SwiftDiffusion/Sources/ControlModel.swift
+index 3acde9a..f290e66 100644
+--- a/Libraries/SwiftDiffusion/Sources/ControlModel.swift
++++ b/Libraries/SwiftDiffusion/Sources/ControlModel.swift
+@@ -387,7 +387,7 @@ extension ControlModel {
+       .qwenImage2_1, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage,
+       .cosmos2_5_2b, .cosmos2_5_2_9b,
+       .seedvr2_3b,
+-      .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
++      .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5:
+       tiledHeight =
+         tiledDiffusion.isEnabled
+         ? min(tiledDiffusion.tileSize.height * 8, startHeight) : startHeight
+@@ -610,7 +610,7 @@ extension ControlModel {
+           .wurstchenStageC, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+           .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b,
+           .ltx2, .ltx2_3, .seedvr2_3b,
+-          .seedvr2_7b,
++          .seedvr2_7b, .kandinskySR,
+           .ideogram4,
+           .krea2:
+           break
+@@ -934,7 +934,7 @@ extension ControlModel {
+           .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b,
+           .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+           .seedvr2_3b,
+-          .seedvr2_7b,
++          .seedvr2_7b, .kandinskySR,
+           .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+           fatalError()
+         }
+@@ -970,7 +970,7 @@ extension ControlModel {
+           .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b,
+           .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+           .seedvr2_3b,
+-          .seedvr2_7b,
++          .seedvr2_7b, .kandinskySR,
+           .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+           fatalError()
+         }
+@@ -993,7 +993,7 @@ extension ControlModel {
+         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b,
+         .ltx2, .ltx2_3, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -1051,7 +1051,7 @@ extension ControlModel {
+               .cosmos2_5_2b, .cosmos2_5_2_9b,
+               .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++              .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+               fatalError()
+             }
+           }
+@@ -1089,7 +1089,7 @@ extension ControlModel {
+         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b,
+         .ltx2, .ltx2_3, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -1124,7 +1124,7 @@ extension ControlModel {
+           .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b,
+           .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+           .seedvr2_3b,
+-          .seedvr2_7b,
++          .seedvr2_7b, .kandinskySR,
+           .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+           fatalError()
+         }
+@@ -1147,7 +1147,7 @@ extension ControlModel {
+         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b,
+         .ltx2, .ltx2_3, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -1206,7 +1206,7 @@ extension ControlModel {
+               .cosmos2_5_2b, .cosmos2_5_2_9b,
+               .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++              .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+               fatalError()
+             }
+           }
+@@ -1330,7 +1330,7 @@ extension ControlModel {
+           .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b,
+           .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+           .seedvr2_3b,
+-          .seedvr2_7b,
++          .seedvr2_7b, .kandinskySR,
+           .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+           fatalError()
+         }
+@@ -1353,7 +1353,7 @@ extension ControlModel {
+         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b,
+         .ltx2, .ltx2_3, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -1415,7 +1415,7 @@ extension ControlModel {
+               .cosmos2_5_2b, .cosmos2_5_2_9b,
+               .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++              .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+               fatalError()
+             }
+           }
+@@ -1522,7 +1522,7 @@ extension ControlModel {
+           .cosmos2_5_2_9b, .ltx2,
+           .ltx2_3,
+           .seedvr2_3b,
+-          .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++          .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+           fatalError()
+         }
+       }
+@@ -1540,7 +1540,7 @@ extension ControlModel {
+         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b,
+         .ltx2, .ltx2_3, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -1843,7 +1843,7 @@ extension ControlModel {
+       .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+       .mossImage, .mingImage,
+       .cosmos2_5_2b, .cosmos2_5_2_9b,
+-      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
++      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+       fatalError()
+     }
+     for emptyControl in emptyControls {
+@@ -1992,7 +1992,7 @@ extension ControlModel {
+       .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
+       .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+       .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b,
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4,
+       .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+@@ -2393,7 +2393,7 @@ extension ControlModel {
+       .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
+       .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+       .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b,
++      .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4,
+       .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+@@ -2550,7 +2550,7 @@ extension ControlModel {
+         .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
+         .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+         .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+-        .seedvr2_3b, .seedvr2_7b,
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2,
+         .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+@@ -2638,7 +2638,7 @@ extension ControlModel {
+         .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+         .mossImage, .mingImage,
+         .cosmos2_5_2b, .cosmos2_5_2_9b,
+-        .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
++        .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
+         fatalError()
+       }
+     }
+@@ -2786,7 +2786,7 @@ extension ControlModel {
+       .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
+       .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2,
+       .ltx2_3, .seedvr2_3b,
+-      .seedvr2_7b,
++      .seedvr2_7b, .kandinskySR,
+       .ideogram4,
+       .krea2, .longcatVideoAvatar1_5:
+       break
+diff --git a/Libraries/SwiftDiffusion/Sources/CoreML/UNetCoreML.swift b/Libraries/SwiftDiffusion/Sources/CoreML/UNetCoreML.swift
+index 8c37966..d4d29ae 100644
+--- a/Libraries/SwiftDiffusion/Sources/CoreML/UNetCoreML.swift
++++ b/Libraries/SwiftDiffusion/Sources/CoreML/UNetCoreML.swift
+@@ -358,7 +358,7 @@ extension UNetFromCoreML {
+         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux2,
+         .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2,
+         .ltx2_3, .seedvr2_3b,
+-        .seedvr2_7b,
++        .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+diff --git a/Libraries/SwiftDiffusion/Sources/FirstStage.swift b/Libraries/SwiftDiffusion/Sources/FirstStage.swift
+index 2d58e53..edb854b 100644
+--- a/Libraries/SwiftDiffusion/Sources/FirstStage.swift
++++ b/Libraries/SwiftDiffusion/Sources/FirstStage.swift
+@@ -200,7 +200,7 @@ extension FirstStage {
+         from: x[0..<batchSize, startHeight..<shape[1], 0..<startWidth, 0..<shape[3]].copied()
+           .reshaped(.HWC(1, audioFrames, shape[3])))
+     case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
+-      .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
++      .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .kandinskySR, .sd3Large, .hunyuanVideo, .wan21_1_3b,
+       .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .mingImage, .qwenImage2_1, .wan22_5b, .zImage,
+       .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .cosmos2_5_2b,
+       .cosmos2_5_2_9b, .ideogram4,
+@@ -269,7 +269,7 @@ extension FirstStage {
+     let scaleFactorZ: Int
+     let scaleFactor: Int
+     switch version {
+-    case .v1, .v2, .sd3, .sd3Large, .pixart, .auraflow, .flux1, .sdxlBase, .sdxlRefiner, .ssd1b,
++    case .v1, .v2, .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinskySR, .sdxlBase, .sdxlRefiner, .ssd1b,
+       .svdI2v, .kandinsky21, .hiDreamI1, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+       .flux3_5b, .fibo2, .mossImage,
+       .ideogram4:
+@@ -378,7 +378,7 @@ extension FirstStage {
+         outputChannels = 3
+       }
+       causalAttentionMask = nil
+-    case .sd3, .sd3Large, .flux1, .hiDreamI1, .zImage:
++    case .sd3, .sd3Large, .flux1, .kandinskySR, .hiDreamI1, .zImage:
+       let startWidth = tiledDecoding ? decodingTileSize.width : startWidth
+       let startHeight = tiledDecoding ? decodingTileSize.height : startHeight
+       let decoderUsesFlashAttention =
+@@ -1167,7 +1167,7 @@ extension FirstStage {
+             audio = nil
+           }
+         case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
+-          .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
++          .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .kandinskySR, .sd3Large, .hunyuanVideo, .wan21_1_3b,
+           .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .mingImage, .qwenImage2_1, .wan22_5b, .zImage,
+           .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .cosmos2_5_2b,
+           .cosmos2_5_2_9b,
+@@ -1306,7 +1306,7 @@ extension FirstStage {
+           Tensor<FloatType>([0.229, 0.224, 0.225], .GPU(0), .NHWC(1, 1, 1, 3)))
+         return (std .* result + mean).clamped(0...1) * 2 - 1
+       case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
+-        .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
++        .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .kandinskySR, .sd3Large, .hunyuanVideo, .wan21_1_3b,
+         .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .mingImage, .qwenImage2_1, .wan22_5b, .zImage,
+         .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage, .cosmos2_5_2b,
+         .cosmos2_5_2_9b, .ideogram4,
+@@ -1557,7 +1557,7 @@ extension FirstStage {
+     let scaleFactor: Int
+     let scaleFactorZ: Int
+     switch version {
+-    case .v1, .v2, .sd3, .sd3Large, .pixart, .auraflow, .flux1, .sdxlBase, .sdxlRefiner, .ssd1b,
++    case .v1, .v2, .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinskySR, .sdxlBase, .sdxlRefiner, .ssd1b,
+       .svdI2v, .kandinsky21, .hiDreamI1, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+       .flux3_5b, .fibo2, .mossImage,
+       .ideogram4:
+@@ -1699,7 +1699,7 @@ extension FirstStage {
+       }
+       outputChannels = 8
+       causalAttentionMask = nil
+-    case .sd3, .sd3Large, .flux1, .hiDreamI1, .zImage:
++    case .sd3, .sd3Large, .flux1, .kandinskySR, .hiDreamI1, .zImage:
+       let startWidth = tiledEncoding ? encodingTileSize.width : startWidth
+       let startHeight = tiledEncoding ? encodingTileSize.height : startHeight
+       let encoderUsesFlashAttention = usesFlashAttention && startWidth * startHeight >= 256 * 176
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift b/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+index 34da7df..e9dbc54 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+@@ -54,6 +54,12 @@ public enum KandinskySRTiling {
+     return result
+   }
+ 
++  /// Number of tiles the generator runs for a `width`×`height` px image (after padding to one tile).
++  public static func tileCount(width: Int, height: Int) -> Int {
++    return positions(length: paddedLength(height, tile: tile), tile: tile, stride: stride).count
++      * positions(length: paddedLength(width, tile: tile), tile: tile, stride: stride).count
++  }
++
+   /// Length after replicate-padding up to a minimum of one tile.
+   public static func paddedLength(_ length: Int, tile: Int) -> Int {
+     return max(length, tile)
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+index 8fbddfc..7abe0c6 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+@@ -135,7 +135,7 @@ extension UNetProtocol {
+       .flux2_4b, .flux3_5b, .fibo2, .mossImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .krea2,
+       .ltx2, .ltx2_3,
+       .longcatVideoAvatar1_5,
+-      .minimaxH3, .minimaxH3Image:
++      .minimaxH3, .minimaxH3Image, .kandinskySR:
+       return nil
+     case .seedvr2_3b, .seedvr2_7b:
+       return graph.variable(
+@@ -196,7 +196,7 @@ public func UNetExtractConditions<FloatType: TensorNumeric & BinaryFloatingPoint
+     }
+     return Array(conditions[0..<prefixCount]) + fixedConditions
+   case .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2, .wurstchenStageB,
+-    .wurstchenStageC, .seedvr2_3b, .seedvr2_7b:
++    .wurstchenStageC, .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+     return conditions
+   case .ideogram4:
+     var extracted =
+@@ -690,7 +690,7 @@ public func externalOnDemandPartially(
+       .cosmos2_5_2_9b, .ltx2,
+       .ltx2_3,
+       .seedvr2_3b,
+-      .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
++      .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5:
+       return false
+     case .minimaxH3, .minimaxH3Image:
+       return true
+@@ -704,7 +704,7 @@ public func externalOnDemandPartially(
+       .qwenImage2_1, .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .mossImage,
+       .cosmos2_5_2b, .cosmos2_5_2_9b,
+       .ltx2,
+-      .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++      .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return true
+     }
+   }
+@@ -795,6 +795,9 @@ extension UNetFromNNC {
+     let isTeaCacheEnabled = teaCacheConfiguration.threshold > 0
+     var unconditionalUNet: ModelBuilderOrModel? = nil
+     switch version {
++    case .kandinskySR:
++      // One step, tiled, with baked tables: `KandinskySRGenerator` runs it, never the sampler.
++      fatalError("Kandinsky ImageSR does not run through UNetFromNNC")
+     case .minimaxH3, .minimaxH3Image:
+       let layout = MiniMaxH3Layout.load(filePath: filePath, isImage: version == .minimaxH3Image)
+       // MiniMax H3 Image is the same transformer without the audio stream; it denoises one frame
+@@ -2427,7 +2430,7 @@ extension UNetFromNNC {
+         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+         .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+         .flux3_5b, .fibo2, .mossImage,
+-        .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++        .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4, .krea2,
+         .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -2498,7 +2501,7 @@ extension UNetFromNNC {
+       .ideogram4, .krea2, .ltx2,
+       .ltx2_3,
+       .seedvr2_3b,
+-      .seedvr2_7b, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++      .seedvr2_7b, .kandinskySR, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       modelKey = "dit"
+     }
+     let externalData: DynamicGraph.Store.Codec =
+@@ -2697,7 +2700,7 @@ extension UNetFromNNC {
+               let layers = MiniMaxH3Layout.load(filePath: filePath).layers.count
+               return [Int: Int](uniqueKeysWithValues: (0..<layers).map { ($0, $0) })
+             case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b,
+-              .seedvr2_7b, .fibo2:
++              .seedvr2_7b, .kandinskySR, .fibo2:
+               fatalError()
+             }
+           }()
+@@ -3143,7 +3146,8 @@ extension UNetFromNNC {
+           return finalEncoding
+         }
+       case .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner, .ssd1b,
+-        .svdI2v, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .seedvr2_3b, .seedvr2_7b:
++        .svdI2v, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .seedvr2_3b, .seedvr2_7b,
++        .kandinskySR:
+         break
+       case .ideogram4:
+         let imageLength = (originalShape[1] / 2) * (originalShape[2] / 2)
+@@ -3641,6 +3645,8 @@ extension UNetFromNNC {
+         teaCache.compile(model: unet, inputs: inputs)
+         return
+       }
++    case .kandinskySR:
++      fatalError("Kandinsky ImageSR does not run through UNetFromNNC")
+     case .seedvr2_3b, .seedvr2_7b:
+       let x = DynamicGraph.Tensor<FloatType>(inputs[0])
+       let shape = x.shape
+@@ -5752,6 +5758,8 @@ extension UNetFromNNC {
+         axis: 1, videoOutputCond,
+         audioOutputCond.reshaped(.NHWC(batchSize, audioHeight, startWidth, shape[3])))
+       return Functional.concat(axis: 0, etUncond, etCond)
++    case .kandinskySR:
++      fatalError("Kandinsky ImageSR does not run through UNetFromNNC")
+     case .seedvr2_3b, .seedvr2_7b:
+       let timestep = DynamicGraph.Tensor<FloatType>(restInputs[0])
+       let text = DynamicGraph.Tensor<FloatType>(restInputs[1])
+@@ -5861,7 +5869,7 @@ extension UNetFromNNC {
+       .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
+       .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .mingImage,
+       .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .cosmos2_5_2b,
+-      .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b,
++      .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+       .ideogram4, .krea2, .longcatVideoAvatar1_5:
+       return (0, 0)
+     case .ltx2, .ltx2_3:
+@@ -5993,7 +6001,7 @@ extension UNetFromNNC {
+       .kandinsky21, .qwenImage, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner, .ssd1b,
+       .svdI2v, .v1, .v2,
+       .wan21_14b, .wan21_1_3b, .zImage, .mingImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .seedvr2_3b,
+-      .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
++      .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5:
+       tileScaleFactor = 8
+     case .hiDreamO1:
+       tileScaleFactor = 32
+@@ -6242,7 +6250,7 @@ extension UNetFromNNC {
+         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+         .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .mingImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+         .flux3_5b, .fibo2, .mossImage,
+-        .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++        .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4, .krea2,
+         .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+@@ -6285,7 +6293,7 @@ extension UNetFromNNC {
+       .flux2_4b, .flux3_5b, .fibo2, .mossImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .krea2,
+       .ltx2, .ltx2_3,
+       .seedvr2_3b,
+-      .seedvr2_7b,
++      .seedvr2_7b, .kandinskySR,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return x
+     }
+diff --git a/Libraries/SwiftDiffusion/Sources/Samplers/Sampler.swift b/Libraries/SwiftDiffusion/Sources/Samplers/Sampler.swift
+index f00bc4e..5ab29dd 100644
+--- a/Libraries/SwiftDiffusion/Sources/Samplers/Sampler.swift
++++ b/Libraries/SwiftDiffusion/Sources/Samplers/Sampler.swift
+@@ -44,6 +44,7 @@ public enum ModelVersion: String, Codable {
+   case minimaxH3Image = "minimax_h3_image"
+   case mossImage = "moss_image"
+   case mingImage = "ming_image"
++  case kandinskySR = "kandinsky_sr"
+ }
+ 
+ public enum TextEncoderVersion: String, Codable {
+@@ -563,7 +564,7 @@ func isBatchEnabled(_ version: ModelVersion) -> Bool {
+     .krea2:
+     return true
+   case .hunyuanVideo, .svdI2v, .wan21_14b, .wan21_1_3b, .wan22_5b, .ltx2, .ltx2_3, .seedvr2_3b,
+-    .seedvr2_7b, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image, .fibo2:
++    .seedvr2_7b, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image, .fibo2, .kandinskySR:
+     return false
+   }
+ }
+diff --git a/Libraries/SwiftDiffusion/Sources/TeaCache/TeaCache.swift b/Libraries/SwiftDiffusion/Sources/TeaCache/TeaCache.swift
+index c3263e3..a262525 100644
+--- a/Libraries/SwiftDiffusion/Sources/TeaCache/TeaCache.swift
++++ b/Libraries/SwiftDiffusion/Sources/TeaCache/TeaCache.swift
+@@ -27,7 +27,7 @@ public struct TeaCacheConfiguration {
+       .cosmos2_5_2_9b, .ideogram4,
+       .krea2,
+       .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b, .longcatVideoAvatar1_5:
++      .seedvr2_3b, .seedvr2_7b, .longcatVideoAvatar1_5, .kandinskySR:
+       return ""
+     }
+   }
+@@ -89,7 +89,7 @@ final class TeaCache<FloatType: TensorNumeric & BinaryFloatingPoint> {
+       .cosmos2_5_2_9b, .ideogram4,
+       .krea2,
+       .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b, .longcatVideoAvatar1_5:
++      .seedvr2_3b, .seedvr2_7b, .longcatVideoAvatar1_5, .kandinskySR:
+       break
+     }
+   }
+@@ -145,7 +145,7 @@ final class TeaCache<FloatType: TensorNumeric & BinaryFloatingPoint> {
+       .ltx2, .ltx2_3,
+       .seedvr2_3b,
+       .seedvr2_7b,
+-      .longcatVideoAvatar1_5:
++      .longcatVideoAvatar1_5, .kandinskySR:
+       guard inferModel == nil else { fatalError() }
+     case .hunyuanVideo:
+       if inferModel != nil {
+@@ -226,7 +226,8 @@ final class TeaCache<FloatType: TensorNumeric & BinaryFloatingPoint> {
+       .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2, .minimaxH3Image, .mossImage, .mingImage, .cosmos2_5_2b,
+       .cosmos2_5_2_9b,
+       .ltx2, .ltx2_3,
+-      .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2, .longcatVideoAvatar1_5:
++      .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2, .longcatVideoAvatar1_5,
++      .kandinskySR:
+       fatalError()
+     case .hunyuanVideo:
+       if let inferModel = inferModel {
+@@ -299,7 +300,7 @@ final class TeaCache<FloatType: TensorNumeric & BinaryFloatingPoint> {
+       .ideogram4, .krea2, .ltx2,
+       .ltx2_3,
+       .seedvr2_3b,
+-      .seedvr2_7b, .longcatVideoAvatar1_5:
++      .seedvr2_7b, .longcatVideoAvatar1_5, .kandinskySR:
+       inputs = [lastResidual, restInputs[restInputs.count - 2], restInputs[restInputs.count - 1]]
+     case .flux1:
+       let shift: DynamicGraph.AnyTensor = restInputs[
+diff --git a/Libraries/SwiftDiffusion/Sources/TextEncoder.swift b/Libraries/SwiftDiffusion/Sources/TextEncoder.swift
+index 9de6067..2ed80b1 100644
+--- a/Libraries/SwiftDiffusion/Sources/TextEncoder.swift
++++ b/Libraries/SwiftDiffusion/Sources/TextEncoder.swift
+@@ -4982,6 +4982,10 @@ extension TextEncoder {
+       return encodeMiniMaxH3(
+         images: images, tokens: tokens, tokenLengthUncond: &tokenLengthUncond,
+         tokenLengthCond: &tokenLengthCond, modifier: modifier)
++    case .kandinskySR:
++      // Prompt-free: the text conditioning is baked into the checkpoint's tables, and the generator
++      // (`KandinskySRGenerator`) never builds a text encoder.
++      fatalError("Kandinsky ImageSR has no text encoder")
+     case .seedvr2_3b, .seedvr2_7b:
+       return encodeSeedVR2(
+         tokenLengthUncond: &tokenLengthUncond, tokenLengthCond: &tokenLengthCond, tokens: tokens)
+@@ -5192,7 +5196,7 @@ extension TextEncoder {
+         .ideogram4, .krea2, .ltx2,
+         .ltx2_3,
+         .seedvr2_3b,
+-        .seedvr2_7b, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++        .seedvr2_7b, .kandinskySR, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+         fatalError()
+       }
+       if let maskGPU = maskGPU.first, let injectedEmbeddingsGPU = injectedEmbeddingsGPU.first {
+@@ -5233,7 +5237,7 @@ extension TextEncoder {
+                   .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+                   .mossImage, .mingImage,
+                   .cosmos2_5_2b, .cosmos2_5_2_9b,
+-                  .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
++                  .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2,
+                   .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+                   fatalError()
+                 }
+@@ -5277,7 +5281,7 @@ extension TextEncoder {
+                 .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .fibo2,
+                 .mossImage, .mingImage,
+                 .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2,
+-                .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
++                .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+                 .minimaxH3, .minimaxH3Image:
+                 fatalError()
+               }
+diff --git a/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift b/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
+index ef9a7d1..1f8f32f 100644
+--- a/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
++++ b/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
+@@ -65,7 +65,7 @@ extension UNetFixedEncoder {
+       .krea2,
+       .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return true
+-    case .v1, .v2, .kandinsky21:
++    case .v1, .v2, .kandinsky21, .kandinskySR:
+       return false
+     }
+   }
+@@ -213,7 +213,7 @@ extension UNetFixedEncoder {
+       .ideogram4,
+       .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
+       return []
+-    case .v1, .v2, .kandinsky21:
++    case .v1, .v2, .kandinsky21, .kandinskySR:
+       fatalError()
+     }
+   }
+@@ -1043,7 +1043,7 @@ extension UNetFixedEncoder {
+       kvs.append(
+         contentsOf: unetFixed(inputs: zeroProj, numFramesEmb).map { $0.as(of: FloatType.self) })
+       return (kvs, unetFixedWeightMapper)
+-    case .v1, .v2, .kandinsky21:
++    case .v1, .v2, .kandinsky21, .kandinskySR:
+       return (textEncoding, nil)
+     case .hiDreamO1:
+       precondition(textEncoding.count == 36 * 2)
+@@ -1349,7 +1349,7 @@ extension UNetFixedEncoder {
+         .ltx2_3, .seedvr2_3b,
+         .seedvr2_7b,
+         .ideogram4,
+-        .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
++        .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image, .kandinskySR:
+         fatalError()
+       }
+       var timeEmbeds = graph.variable(
+diff --git a/Libraries/Trainer/Sources/LoRATrainer.swift b/Libraries/Trainer/Sources/LoRATrainer.swift
+index 992c840..02d13f9 100644
+--- a/Libraries/Trainer/Sources/LoRATrainer.swift
++++ b/Libraries/Trainer/Sources/LoRATrainer.swift
+@@ -130,7 +130,7 @@ public struct LoRATrainer {
+         case .wan21_1_3b, .wan21_14b, .wan22_5b, .ltx2, .ltx2_3, .cosmos2_5_2b,
+           .cosmos2_5_2_9b,
+           .longcatVideoAvatar1_5,
+-          .seedvr2_3b, .seedvr2_7b:
++          .seedvr2_3b, .seedvr2_7b, .kandinskySR:
+           fatalError()
+         }
+       })()
+@@ -171,7 +171,8 @@ public struct LoRATrainer {
+           return "qwen_3_vl_8b_instruct_q8p.ckpt"
+         case .krea2:
+           return "qwen_3_vl_4b_q8p.ckpt"
+-        case .ltx2, .ltx2_3, .cosmos2_5_2b, .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b:
++        case .ltx2, .ltx2_3, .cosmos2_5_2b, .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b,
++          .kandinskySR:
+           fatalError()
+         }
+       })()
+@@ -2009,7 +2010,7 @@ public struct LoRATrainer {
+         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+         .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+         .ernieImage, .flux2,
+-        .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++        .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2:
+         fatalError()
+@@ -2076,7 +2077,7 @@ public struct LoRATrainer {
+             .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+             .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+             .ernieImage, .flux2,
+-            .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++            .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+             .ideogram4,
+             .krea2:
+             fatalError()
+@@ -6419,7 +6420,7 @@ public struct LoRATrainer {
+         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+         .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+         .ernieImage, .flux2,
+-        .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++        .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2:
+         fatalError()
+@@ -6508,7 +6509,7 @@ public struct LoRATrainer {
+               .cosmos2_5_2_9b, .wan22_5b, .zImage,
+               .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b,
++              .seedvr2_7b, .kandinskySR,
+               .ideogram4, .krea2:
+               fatalError()
+             }
+@@ -6712,7 +6713,7 @@ public struct LoRATrainer {
+         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+         .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+         .ernieImage, .flux2,
+-        .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++        .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+         .ideogram4,
+         .krea2:
+         fatalError()
+@@ -6921,7 +6922,7 @@ public struct LoRATrainer {
+         case .sdxlRefiner, .wurstchenStageC, .wurstchenStageB:
+           embeddingName = ("string_to_param_clip_g", "string_to_param_clip_g")
+           firstStd = 0.01
+-        case .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        case .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+           fatalError()
+         }
+         let embedding0 = graph.variable(
+@@ -7207,7 +7208,7 @@ public struct LoRATrainer {
+                 .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2,
+                 .ltx2_3,
+                 .seedvr2_3b,
+-                .seedvr2_7b, .ideogram4, .krea2:
++                .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+                 fatalError()
+               }
+               if !hasTrainableEmbeddings {
+@@ -7351,7 +7352,7 @@ public struct LoRATrainer {
+               .cosmos2_5_2_9b, .wan22_5b, .zImage,
+               .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b,
++              .seedvr2_7b, .kandinskySR,
+               .ideogram4, .krea2:
+               fatalError()
+             }
+@@ -7460,7 +7461,7 @@ public struct LoRATrainer {
+               .cosmos2_5_2_9b, .wan22_5b, .zImage,
+               .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3,
+               .seedvr2_3b,
+-              .seedvr2_7b,
++              .seedvr2_7b, .kandinskySR,
+               .ideogram4, .krea2:
+               fatalError()
+             }
+diff --git a/Libraries/Trainer/Sources/LoRATrainerCheckpoint.swift b/Libraries/Trainer/Sources/LoRATrainerCheckpoint.swift
+index b24b431..677c836 100644
+--- a/Libraries/Trainer/Sources/LoRATrainerCheckpoint.swift
++++ b/Libraries/Trainer/Sources/LoRATrainerCheckpoint.swift
+@@ -75,7 +75,7 @@ extension LoRATrainerCheckpoint {
+           if let textEmbedding2 = textEmbedding2 {
+             $0.write("string_to_param_clip_l", variable: textEmbedding2)
+           }
+-        case .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        case .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+           fatalError()
+         }
+       }
+@@ -108,7 +108,7 @@ extension LoRATrainerCheckpoint {
+         .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .krea2:
+         modelName = "dit"
+       case .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b,
+-        .seedvr2_7b, .ideogram4:
++        .seedvr2_7b, .kandinskySR, .ideogram4:
+         fatalError()
+       }
+       $0.write(modelName, model: unet) { name, _ in
+@@ -145,7 +145,7 @@ extension LoRATrainerCheckpoint {
+           if let textEmbedding2 = textEmbedding2 {
+             store.write("string_to_param_clip_l", variable: textEmbedding2)
+           }
+-        case .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        case .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+           fatalError()
+         }
+       }
+@@ -162,7 +162,7 @@ extension LoRATrainerCheckpoint {
+           .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+           .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+           .ernieImage, .flux2,
+-          .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++          .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+           .ideogram4,
+           .krea2:
+           fatalError()
+@@ -305,7 +305,7 @@ extension LoRATrainerCheckpoint {
+         modelName = "dit"
+       case .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo,
+         .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage2_1, .wan22_5b, .ltx2, .ltx2_3,
+-        .seedvr2_3b, .seedvr2_7b, .ideogram4:
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4:
+         fatalError()
+       case .ssd1b:
+         UNetMapping = LoRAMapping.SDUNetXLSSD1B
+@@ -355,7 +355,7 @@ extension LoRATrainerCheckpoint {
+           if let textEmbedding2 = exponentialMovingAverage.textEmbedding2 {
+             store.write("string_to_param_clip_l", tensor: textEmbedding2)
+           }
+-        case .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
++        case .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4, .krea2:
+           fatalError()
+         }
+       }
+@@ -372,7 +372,7 @@ extension LoRATrainerCheckpoint {
+           .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
+           .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+           .ernieImage, .flux2,
+-          .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
++          .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .mingImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .kandinskySR,
+           .ideogram4,
+           .krea2:
+           fatalError()
+@@ -522,7 +522,7 @@ extension LoRATrainerCheckpoint {
+         modelName = "dit"
+       case .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo,
+         .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage2_1, .wan22_5b, .ltx2, .ltx2_3,
+-        .seedvr2_3b, .seedvr2_7b, .ideogram4:
++        .seedvr2_3b, .seedvr2_7b, .kandinskySR, .ideogram4:
+         fatalError()
+       case .ssd1b:
+         UNetMapping = LoRAMapping.SDUNetXLSSD1B
+diff --git a/Package.swift b/Package.swift
+index 3996503..7fca0bc 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -670,6 +670,16 @@ let package = Package(
+         "KandinskySRConverterTests.swift",
+       ]
+     ),
++    .testTarget(
++      name: "KandinskySRGeneratorTests",
++      dependencies: [
++        "Diffusion",
++        "LocalImageGenerator",
++        .product(name: "NNC", package: "s4nnc"),
++      ],
++      path: "Libraries/LocalImageGenerator/Tests",
++      sources: ["KandinskySRGeneratorTests.swift"]
++    ),
+   ]
+ )
+ 
+-- 
+2.54.0 (Apple Git-157)
+
