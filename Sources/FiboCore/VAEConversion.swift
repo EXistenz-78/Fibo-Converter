@@ -2,12 +2,26 @@ import Foundation
 
 /// The VAE families that can be converted on their own.
 public enum VAEFamily: String, CaseIterable, Identifiable, Sendable {
-  case h3Image, qwenImage21
+  case h3Image, qwenImage21, flux2, qwenImage
 
   public var id: String { rawValue }
-  public var title: String { self == .h3Image ? "MiniMax H3 Image" : "Qwen Image 2.1" }
+  public var title: String {
+    switch self {
+    case .h3Image: return "MiniMax H3 Image"
+    case .qwenImage21: return "Qwen Image 2.1"
+    case .flux2: return "FLUX.2 / MOSS Image"
+    case .qwenImage: return "Krea 2 / Qwen Image"
+    }
+  }
   /// The option of `ModelConverter`.
-  public var flag: String { self == .h3Image ? "--h3-image-vae" : "--qwen-image-2-1-vae" }
+  public var flag: String {
+    switch self {
+    case .h3Image: return "--h3-image-vae"
+    case .qwenImage21: return "--qwen-image-2-1-vae"
+    case .flux2: return "--flux-2-vae"
+    case .qwenImage: return "--qwen-image-vae"
+    }
+  }
 
   /// Whether a safetensors header is a VAE of this family, by the names (and a shape) only it has.
   func matches(_ header: SafetensorsHeader) -> Bool {
@@ -18,6 +32,14 @@ public enum VAEFamily: String, CaseIterable, Identifiable, Sendable {
     case .qwenImage21:
       return shapes["decoder.upsamples.0.upsamples.0.residual.2.weight"] != nil
         && shapes["conv2.weight"] == [64, 64, 1, 1, 1]
+    case .flux2:
+      // 32 latent channels, with diffusers' names or Black Forest Labs'.
+      return shapes["decoder.conv_in.weight"] == [512, 32, 3, 3]
+        && (shapes["decoder.mid_block.resnets.0.norm1.weight"] != nil || shapes["decoder.mid.block_1.norm1.weight"] != nil)
+    case .qwenImage:
+      // Wan 2.1's names with 16 latent channels and RGB in (Ming-Image's has RGBA).
+      return shapes["decoder.upsamples.0.residual.2.weight"] != nil && shapes["conv2.weight"] == [16, 16, 1, 1, 1]
+        && shapes["encoder.conv1.weight"] == [96, 3, 3, 3, 3]
     }
   }
 }

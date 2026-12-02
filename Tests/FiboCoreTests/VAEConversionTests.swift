@@ -43,6 +43,38 @@ final class VAEConversionTests: XCTestCase {
       ["decoder.upsamples.0.upsamples.0.residual.2.weight": [4], "conv2.weight": [64, 64, 1, 1, 1]])
   }
 
+  private func flux2(_ name: String = "flux2.safetensors", diffusers: Bool = true) throws -> URL {
+    try file(
+      name,
+      diffusers
+        ? ["decoder.conv_in.weight": [512, 32, 3, 3], "decoder.mid_block.resnets.0.norm1.weight": [512]]
+        : ["decoder.conv_in.weight": [512, 32, 3, 3], "decoder.mid.block_1.norm1.weight": [512]])
+  }
+  private func qwenImage(inputs: Int = 3) throws -> URL {
+    try file(
+      "qwen_image_\(inputs).safetensors",
+      [
+        "decoder.upsamples.0.residual.2.weight": [4], "conv2.weight": [16, 16, 1, 1, 1],
+        "encoder.conv1.weight": [96, inputs, 3, 3, 3],
+      ])
+  }
+
+  func testFlux2AndQwenImageFilesAreRecognised() throws {
+    XCTAssertNil(VAEConversion.problem(input: try flux2(), family: .flux2, name: "a", models: models))
+    XCTAssertNil(
+      VAEConversion.problem(input: try flux2("bfl.safetensors", diffusers: false), family: .flux2, name: "a", models: models))
+    XCTAssertNil(VAEConversion.problem(input: try qwenImage(), family: .qwenImage, name: "a", models: models))
+    // Ming-Image's VAE has the same names, with four channels.
+    XCTAssertNotNil(VAEConversion.problem(input: try qwenImage(inputs: 4), family: .qwenImage, name: "a", models: models))
+    for family in [VAEFamily.h3Image, .qwenImage21, .qwenImage] {
+      XCTAssertNotNil(VAEConversion.problem(input: try flux2(), family: family, name: "a", models: models))
+    }
+    XCTAssertNotNil(VAEConversion.problem(input: try qwenImage(), family: .qwenImage21, name: "a", models: models))
+    XCTAssertNotNil(VAEConversion.problem(input: try qwen(), family: .qwenImage, name: "a", models: models))
+    XCTAssertEqual(VAEFamily.flux2.flag, "--flux-2-vae")
+    XCTAssertEqual(VAEFamily.qwenImage.flag, "--qwen-image-vae")
+  }
+
   private func stub(_ body: String) throws {
     let url = helpers.appendingPathComponent("ModelConverter")
     try ("#!/bin/bash\n" + body).write(to: url, atomically: true, encoding: .utf8)
@@ -143,8 +175,7 @@ final class VAEConversionTests: XCTestCase {
   }
 }
 
-/// A VAE conversion with the real tool. Skipped unless VAE_REAL_INPUT (a safetensors file), VAE_REAL_FAMILY (`h3` or
-/// `qwen`), VAE_REAL_HELPERS (the folder with ModelConverter), VAE_REAL_NAME and VAE_REAL_MODELS (the folder to put it in)
+/// A VAE conversion with the real tool. Skipped unless VAE_REAL_INPUT (a safetensors file), VAE_REAL_FAMILY (a `VAEFamily` raw value), VAE_REAL_HELPERS (the folder with ModelConverter), VAE_REAL_NAME and VAE_REAL_MODELS (the folder to put it in)
 /// are set.
 final class VAERealConversionTests: XCTestCase {
   func testRealConversion() async throws {
@@ -154,7 +185,7 @@ final class VAERealConversionTests: XCTestCase {
     else { throw XCTSkip("Set VAE_REAL_INPUT, VAE_REAL_FAMILY, VAE_REAL_HELPERS, VAE_REAL_NAME and VAE_REAL_MODELS.") }
     let folder = URL(fileURLWithPath: models)
     let job = VAEJob(
-      input: URL(fileURLWithPath: input), name: name, family: family == "h3" ? .h3Image : .qwenImage21, models: folder,
+      input: URL(fileURLWithPath: input), name: name, family: try XCTUnwrap(VAEFamily(rawValue: family)), models: folder,
       work: folder.appendingPathComponent("_vae-work"), helpers: URL(fileURLWithPath: helpers))
     try await WorkRunner().run(VAEConversion.steps(job), work: job.work) { event in print(event) }
     try? FileManager.default.removeItem(at: job.work)

@@ -26,11 +26,14 @@ registers them in the models folder's `custom.json`:
   Layer files of Comfy-Org/Ming-Image (about 49 GB); the result adds about 8 GB. It runs on the server of DT Hub 1.10.0+:
   the design as the start image, batch size = layers + 1, guidance 3.
 
-- **VAE** (new in 1.5): converts another VAE (a safetensors file) for MiniMax H3 Image or Qwen Image 2.1 to a ckpt named
+- **VAE** (new in 1.5): converts another VAE (a safetensors file) for MiniMax H3 Image, Qwen Image 2.1, FLUX.2 / MOSS Image or
+  Krea 2 / Qwen Image to a ckpt named
   `<name>_vae_f16.ckpt` in the models folder, so a model can use it instead of its own (DT Hub's Models tab lists it
   under "Add a file…"). It does not touch `custom.json` and never replaces a file. Checked against the official VAEs
   (same tensors, shapes and format; the Qwen conversion also with pictures) with Ostris's H3 VAE and a Qwen Image 2.1
-  texture-fix VAE.
+  texture-fix VAE. The FLUX.2 and Qwen Image conversions need patch `0030`. FLUX.2 was checked with an FP8 finetune
+  with diffusers' names (same tensors, shapes and format as the official VAE); Black Forest Labs' names and the Qwen
+  Image conversion have not been run on a real file yet. A FLUX.2 file's latent statistics (`bn.*`) are not kept.
 
 - **Kandinsky ImageSR**: converts the transformer of
   [kandinskylab/Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) (MIT), a one-step,
@@ -64,7 +67,8 @@ The conversion tools are built from the Draw Things fork checkout (`FORK`, defau
 `dthub-engine`: SwiftPM targets `ModelConverter` and `QuantI8x`, an i8x variant of the fork's `ModelQuantizer` that also knows
 the MiniMax H3 Image and Ming-Image rules). The patches are in `Third-party/`. The Kandinsky ImageSR tab
 needs tools built from the fork's `kandinsky-sr` branch (`FORK=…/Developer-krea2/fork-kandinsky Scripts/build-app.sh`);
-with the default checkout its conversion fails. The tools are copied into the app (`Contents/Helpers`).
+with the default checkout its conversion fails. The VAE tab's FLUX.2 and Qwen Image choices also need patch `0030`
+(branch `vae-converters`, `FORK=…/Developer-krea2/fork-vae`, which includes Kandinsky). The tools are copied into the app (`Contents/Helpers`).
 
 ## Credits and third-party tools
 

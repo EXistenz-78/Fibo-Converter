@@ -1,0 +1,199 @@
+From 16ab92ecd4f9201d951dafed98d7d5bce97fa9c8 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 3 Dec 2026 00:31:43 +0100
+Subject: [PATCH] ModelConverter: FLUX.2 and Qwen Image VAEs on their own
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift           | 147 ++++++++++++++++++
+ .../Sources/Models/WanVAE.swift               |   2 +-
+ 2 files changed, 148 insertions(+), 1 deletion(-)
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 101cb0f..824cfd5 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -54,6 +54,18 @@ struct Converter: ParsableCommand {
+       "Convert a Qwen Image 2.1 VAE: --file is a safetensors file with its original names (conv1, encoder.downsamples, decoder.upsamples). Writes <name>_f16.ckpt."
+   )
+   var qwenImage21Vae = false
++  @Flag(
++    name: .customLong("flux-2-vae"),
++    help:
++      "Convert a FLUX.2 VAE (also MOSS Image's): --file is a safetensors file with diffusers names or Black Forest Labs' (encoder.down, decoder.up). Writes <name>_f16.ckpt."
++  )
++  var flux2Vae = false
++  @Flag(
++    name: .customLong("qwen-image-vae"),
++    help:
++      "Convert a Qwen Image VAE (also Krea 2's): --file is a safetensors file with Wan's names (conv1, encoder.downsamples, decoder.upsamples), as ComfyUI's qwen_image_vae. Writes <name>_f16.ckpt."
++  )
++  var qwenImageVae = false
+   @Flag(
+     help:
+       "Convert Ming-Image's vision tower and image projection (image editing): --file is ComfyUI's ming_image_0.1_ling_mini_2.0_bf16.safetensors. Writes <name>_f16.ckpt."
+@@ -104,6 +116,14 @@ struct Converter: ParsableCommand {
+       try convertQwenImage2_1VAE()
+       return
+     }
++    if flux2Vae {
++      try convertFlux2VAE()
++      return
++    }
++    if qwenImageVae {
++      try convertQwenImageVAE()
++      return
++    }
+     if mingVision {
+       try convertMingVision()
+       return
+@@ -666,6 +686,133 @@ struct Converter: ParsableCommand {
+     print("Not used: \(states.count - targets.count) temporal tensors")
+   }
+ 
++  private enum MappedVAEError: Error, CustomStringConvertible {
++    case cannotOpenFile(String)
++    case missing([String])
++    case unexpected([String])
++    var description: String {
++      switch self {
++      case .cannotOpenFile(let path): return "Cannot open \(path) as a safetensors file."
++      case .missing(let names):
++        return "The VAE file lacks \(names.count) weights: \(names.prefix(5).joined(separator: ", "))."
++      case .unexpected(let names):
++        return "The file has weights this VAE does not: \(names.prefix(5).joined(separator: ", "))."
++      }
++    }
++  }
++
++  /// Writes the weights a decoder and an encoder mapper name, as `__decoder__[...]` and `__encoder__[...]`. Every
++  /// name is looked up before anything is written; a weight left over must be one `ignored` accepts.
++  private func writeVAE(
++    graph: DynamicGraph, safeTensors: SafeTensors, states: [String: TensorDescriptor],
++    mappings: [(ModelWeightMapping, String)], shapedNorms: Bool = false, ignored: (String) -> Bool
++  ) throws {
++    let names = Set(mappings.flatMap { $0.0.keys })
++    let missing = names.subtracting(states.keys).sorted()
++    guard missing.isEmpty else { throw MappedVAEError.missing(missing) }
++    let unused = Set(states.keys).subtracting(names).sorted()
++    let extra = unused.filter { !ignored($0) }
++    guard extra.isEmpty else { throw MappedVAEError.unexpected(extra) }
++    let outputPath = URL(fileURLWithPath: outputDirectory)
++      .appendingPathComponent("\(Importer.cleanup(filename: name))_f16.ckpt").path
++    do {
++      try graph.openStore(outputPath) { store in
++        store.removeAll()
++        try store.withTransaction {
++          for (mapping, prefix) in mappings {
++            for (key, element) in mapping.sorted(by: { $0.key < $1.key }) {
++              guard let descriptor = states[key] else { throw MappedVAEError.missing([key]) }
++              try safeTensors.with(descriptor) { source in
++                var tensor = Tensor<FloatType>(from: source)
++                // FLUX.2's group norms are stored as [1, channels, 1, 1].
++                if shapedNorms && key.contains("norm") && tensor.shape.count == 1 {
++                  tensor = tensor.reshaped(.NCHW(1, tensor.shape[0], 1, 1))
++                }
++                // diffusers stores the attention projections as linear layers, the engine as 1 x 1 convolutions.
++                if key.contains(".attentions.") && key.hasSuffix(".weight") && tensor.shape.count == 2 {
++                  tensor = tensor.reshaped(.NCHW(tensor.shape[0], tensor.shape[1], 1, 1))
++                }
++                element.write(
++                  graph: graph, to: store, tensor: tensor, format: element.format, isDiagonalUp: false,
++                  isDiagonalDown: false
++                ) { "\(prefix)[\($0)]" }
++              }
++            }
++          }
++        }
++      }
++    } catch {
++      try? FileManager.default.removeItem(atPath: outputPath)
++      try? FileManager.default.removeItem(atPath: outputPath + "-tensordata")
++      throw error
++    }
++    print("Wrote \(outputPath): \(names.count) of \(states.count) tensors used")
++    if !unused.isEmpty { print("Not used: \(unused.prefix(10))") }
++  }
++
++  /// Converts a FLUX.2 VAE: the engine's `Encoder` and `Decoder` with 32 latent channels and both quant convolutions.
++  /// The latent statistics (`bn.*`) are not part of the file the engine reads: it takes them from the model.
++  private func convertFlux2VAE() throws {
++    guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: file)) else {
++      throw MappedVAEError.cannotOpenFile(file)
++    }
++    var states = safeTensors.states
++    let diffusers = states.keys.contains { $0.contains(".mid_block.") }
++    if !diffusers {
++      // The mapper's names for this layout are `first_stage_model.*`, with the quant convolutions at the top.
++      var renamed = [String: TensorDescriptor]()
++      for (key, value) in states {
++        var key = key
++        for convolution in ["encoder.quant_conv.", "decoder.post_quant_conv."] where key.hasPrefix(convolution) {
++          key = String(key.dropFirst("encoder.".count))
++        }
++        renamed[key.hasPrefix("bn.") ? key : "first_stage_model.\(key)"] = value
++      }
++      states = renamed
++    }
++    let graph = DynamicGraph()
++    try graph.withNoGrad {
++      let (decoder, _, decoderMapper) = Decoder(
++        channels: [128, 256, 512, 512], numRepeat: 2, batchSize: 1, startWidth: 8, startHeight: 8,
++        inputChannels: 32, highPrecisionKeysAndValues: false, usesFlashAttention: false,
++        paddingFinalConvLayer: true, format: .NHWC, quantLayer: true)
++      let (encoder, _, encoderMapper) = Encoder(
++        channels: [128, 256, 512, 512], numRepeat: 2, batchSize: 1, startWidth: 8, startHeight: 8,
++        usesFlashAttention: false, format: .NHWC, quantLayer: true, outputChannels: 32)
++      decoder.compile(inputs: graph.variable(.GPU(0), .NHWC(1, 8, 8, 32), of: FloatType.self))
++      encoder.compile(inputs: graph.variable(.GPU(0), .NHWC(1, 64, 64, 3), of: FloatType.self))
++      let format: ModelWeightFormat = diffusers ? .diffusers : .generativeModels
++      try writeVAE(
++        graph: graph, safeTensors: safeTensors, states: states,
++        mappings: [(decoderMapper(format), "__decoder__"), (encoderMapper(format), "__encoder__")], shapedNorms: true
++      ) { $0.hasPrefix("bn.") }
++    }
++  }
++
++  /// Converts a Qwen Image VAE: Wan 2.1's graph on one frame (3D convolutions are kept, the engine reduces them
++  /// when it loads). The temporal convolutions are not used.
++  private func convertQwenImageVAE() throws {
++    guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: file)) else {
++      throw MappedVAEError.cannotOpenFile(file)
++    }
++    let graph = DynamicGraph()
++    try graph.withNoGrad {
++      let (decoderMapper, decoder) = WanDecoderCausal3D(
++        channels: [96, 192, 384, 384], numRepeat: 2, startWidth: 8, startHeight: 8, startDepth: 1,
++        paddingFinalConvLayer: true, wan22: false, outputChannels: 3, highPrecisionFinalNorm: false,
++        usesFlashAttention: false, format: .NHWC)
++      let (encoderMapper, encoder) = WanEncoderCausal3D(
++        channels: [96, 192, 384, 384], numRepeat: 2, startWidth: 8, startHeight: 8, startDepth: 1,
++        wan22: false, inputChannels: 3, usesFlashAttention: false, format: .NHWC)
++      decoder.compile(inputs: graph.variable(.GPU(0), .NHWC(1, 8, 8, 16), of: FloatType.self))
++      encoder.compile(inputs: graph.variable(.GPU(0), .NHWC(1, 64, 64, 3), of: FloatType.self))
++      try writeVAE(
++        graph: graph, safeTensors: safeTensors, states: safeTensors.states,
++        mappings: [(decoderMapper(.diffusers), "__decoder__"), (encoderMapper(.diffusers), "__encoder__")]
++      ) { $0.contains(".time_conv.") }
++    }
++  }
++
+   /// Converts Ming-Image's VAE with the Wan VAE graph (RGBA on both ends): `__encoder__[...]`,
+   /// `__decoder__[...]`, as the engine reads them.
+   private func convertMingVAE() throws {
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/WanVAE.swift b/Libraries/SwiftDiffusion/Sources/Models/WanVAE.swift
+index 8e15eac..14ab7a4 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/WanVAE.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/WanVAE.swift
+@@ -1803,7 +1803,7 @@ public func WanDecoderCausal3D(
+   }
+ }
+ 
+-func WanEncoderCausal3D(
++public func WanEncoderCausal3D(
+   channels: [Int], numRepeat: Int, startWidth: Int, startHeight: Int, startDepth: Int,
+   wan22: Bool, inputChannels: Int, usesFlashAttention: Bool, format: TensorFormat
+ ) -> (ModelWeightMapper, Model) {
+-- 
+2.54.0 (Apple Git-157)
+
