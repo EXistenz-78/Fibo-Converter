@@ -52,7 +52,7 @@ public enum H3Conversion {
   private static let template = """
     {
       "version": "minimax_h3_image", "modifier": "kontext", "is_consistency_model": true,
-      "default_scale": 32, "prefix": "",
+      "default_scale": 32, "prefix": "", "upcast_attention": false,
       "text_encoder": "qwen_3_vl_32b_50_i8x.ckpt", "autoencoder": "minimax_h3_image_vae_f16.ckpt",
       "objective": {"u": {"condition_scale": 1000}},
       "noise_discretization": {"rf": {"_0": {"sigma_min": 0, "sigma_max": 1, "condition_scale": 1000}}}
