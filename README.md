@@ -37,7 +37,8 @@ registers them in the models folder's `custom.json`:
   prompt-free image upscaler, and quantizes it to 8-bit S. Download one file (`transformer/diffusion_pytorch_model.safetensors`,
   about 8 GB); the result is about 4 GB (8-bit S) or 8 GB (f16). It uses the FLUX VAE `flux_1_vae_f16.ckpt`, which must
   already be in the models folder. It will run only on a Draw Things engine fork server with Kandinsky ImageSR support,
-  which is still being written; the tab has only been tested with stand-in tools.
+  which is still being written; the tab has only been tested with stand-in tools. It converts in its work folder, so
+  an 8-bit S run leaves an f16 model already in the models folder alone (its own intermediate is deleted, not trashed).
 
 The Any-safetensors and MiniMax H3 tabs are new in 1.1 and have only been tested with stand-in tools, not on real weights.
 
