@@ -1,0 +1,109 @@
+From c3c352201144a2eb96ac5fd39c7a26647d3bf17c Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 19:32:29 +0100
+Subject: [PATCH] Kandinsky SR: decode the tile in FP32
+
+FirstStage.decodesInHighPrecision (default false, every family unchanged)
+runs the existing FP32 decode path from the first try. Only
+KandinskySRGenerator.makeFirstStage sets it: the FP16 FLUX VAE decode was
+7.7-8.9/255 off the FP32 reference on the reference tile, FP32 decode gives
+0.49/0.60 (f16) and 0.76/1.27 (i8x). Encode stays FP16.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sources/KandinskySRGenerator.swift        |  8 +++++--
+ .../Tests/KandinskySRGeneratorTests.swift     | 23 +++++++++++++++++++
+ .../SwiftDiffusion/Sources/FirstStage.swift   |  8 +++++--
+ 3 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift b/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+index b94a1cf..0297284 100644
+--- a/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/KandinskySRGenerator.swift
+@@ -195,19 +195,23 @@ extension KandinskySRGenerator {
+     ) = (nil, nil, 1, nil, nil, nil)
+ 
+   /// The FLUX VAE for this path: version `.kandinskySR` (FLUX graph), identity latents scaling, never tiled inside
+-  /// a 1024 px tile. Nothing is loaded until the first encode/decode.
++  /// a 1024 px tile, decoder in FP32. Nothing is loaded until the first encode/decode.
+   public static func makeFirstStage(
+     filePath: String, highPrecisionKeysAndValues: Bool, highPrecisionFallback: Bool,
+     externalOnDemand: Bool, usesFlashAttention: Bool, deviceProperties: DeviceProperties
+   ) -> FirstStage<FloatType> {
+     let untiled = TiledConfiguration(
+       isEnabled: false, tileSize: .init(width: 16, height: 16), tileOverlap: 2)
+-    return FirstStage<FloatType>(
++    var firstStage = FirstStage<FloatType>(
+       filePath: filePath, version: .kandinskySR, latentsScaling: firstStageLatentsScaling,
+       highPrecisionKeysAndValues: highPrecisionKeysAndValues,
+       highPrecisionFallback: highPrecisionFallback, tiledDecoding: untiled, tiledDiffusion: untiled,
+       externalOnDemand: externalOnDemand, usesFlashAttention: usesFlashAttention,
+       alternativeFilePath: nil, alternativeDecoderVersion: nil, deviceProperties: deviceProperties)
++    // FP32 decode: the FP16 FLUX VAE decode is ~8/255 off the FP32 reference on the high-frequency
++    // detail this model restores (FP32: ~0.4/255). Encode stays FP16 (it costs ~0.4/255).
++    firstStage.decodesInHighPrecision = true
++    return firstStage
+   }
+ 
+   /// The real pipeline: FLUX VAE through `firstStage` (built by `makeFirstStage`: identity latents scaling) and the
+diff --git a/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift b/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+index de5a59e..02dc085 100644
+--- a/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
++++ b/Libraries/LocalImageGenerator/Tests/KandinskySRGeneratorTests.swift
+@@ -240,4 +240,27 @@ final class KandinskySRGeneratorTests: XCTestCase {
+       XCTAssertEqual(Float(scaled[0, 0, 0, i]), value, accuracy: 1e-3)
+     }
+   }
++
++  // The FP16 FLUX VAE decode is ~8/255 off the FP32 reference on high-frequency detail: this path decodes in
++  // FP32, and only this path (a FirstStage built any other way keeps the FP16 decode). The decode itself
++  // needs the VAE weights; Task 6 measures it on the reference tile.
++  func testOnlyTheKandinskyFirstStageDecodesInFP32() {
++    let deviceProperties = DeviceProperties(
++      isFreadPreferred: false, memoryCapacity: .high, isNHWCPreferred: false,
++      cacheUri: URL(fileURLWithPath: NSTemporaryDirectory()), isPartialOffloadPreferred: false)
++    let kandinsky = KandinskySRGenerator.makeFirstStage(
++      filePath: "/nonexistent/kandinsky_sr_vae.ckpt", highPrecisionKeysAndValues: false,
++      highPrecisionFallback: true, externalOnDemand: false, usesFlashAttention: false,
++      deviceProperties: deviceProperties)
++    XCTAssertTrue(kandinsky.decodesInHighPrecision)
++    let untiled = TiledConfiguration(
++      isEnabled: false, tileSize: .init(width: 16, height: 16), tileOverlap: 2)
++    let flux = FirstStage<FloatType>(
++      filePath: "/nonexistent/flux_1_vae_f16.ckpt", version: .flux1,
++      latentsScaling: (nil, nil, 0.3611, 0.1159, nil, nil), highPrecisionKeysAndValues: false,
++      highPrecisionFallback: true, tiledDecoding: untiled, tiledDiffusion: untiled,
++      externalOnDemand: false, usesFlashAttention: false, alternativeFilePath: nil,
++      alternativeDecoderVersion: nil, deviceProperties: deviceProperties)
++    XCTAssertFalse(flux.decodesInHighPrecision)
++  }
+ }
+diff --git a/Libraries/SwiftDiffusion/Sources/FirstStage.swift b/Libraries/SwiftDiffusion/Sources/FirstStage.swift
+index edb854b..dc52981 100644
+--- a/Libraries/SwiftDiffusion/Sources/FirstStage.swift
++++ b/Libraries/SwiftDiffusion/Sources/FirstStage.swift
+@@ -30,6 +30,9 @@ public struct FirstStage<FloatType: TensorNumeric & BinaryFloatingPoint> {
+   /// Seamless tile: the decoder of Krea 2, Z-Image, FLUX.2 and FLUX.3 wraps its padding on these
+   /// axes and decodes the whole latent at once (no tiles). nil = today's decoder.
+   public var wrap: SeamlessTile? = nil
++  /// Decode in FP32 from the first try instead of only as the NaN fallback. Off for every family;
++  /// Kandinsky ImageSR turns it on (its FP16 FLUX VAE decode loses ~8/255 on high-frequency detail).
++  public var decodesInHighPrecision = false
+   public init(
+     filePath: String, version: ModelVersion,
+     latentsScaling: (
+@@ -1317,8 +1320,9 @@ extension FirstStage {
+       }
+     }
+     let (result, audio, decoder) = decode(
+-      x, decoder: existingDecoder, highPrecision: false, cancellation: cancellation)
+-    if highPrecisionFallback && !isCancelled.load(ordering: .acquiring)
++      x, decoder: existingDecoder, highPrecision: decodesInHighPrecision,
++      cancellation: cancellation)
++    if highPrecisionFallback && !decodesInHighPrecision && !isCancelled.load(ordering: .acquiring)
+       && isNaN(result.rawValue.toCPU())
+     {
+       let (highPrecisionResult, audio, _) = decode(
+-- 
+2.54.0 (Apple Git-157)
+
