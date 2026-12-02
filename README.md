@@ -32,8 +32,9 @@ registers them in the models folder's `custom.json`:
   under "Add a file…"). It does not touch `custom.json` and never replaces a file. Checked against the official VAEs
   (same tensors, shapes and format; the Qwen conversion also with pictures) with Ostris's H3 VAE and a Qwen Image 2.1
   texture-fix VAE. The FLUX.2 and Qwen Image conversions need patch `0030`. FLUX.2 was checked with an FP8 finetune
-  with diffusers' names (same tensors, shapes and format as the official VAE); Black Forest Labs' names and the Qwen
-  Image conversion have not been run on a real file yet. A FLUX.2 file's latent statistics (`bn.*`) are not kept.
+  with diffusers' names (same tensors, shapes and format as the official VAE); The Qwen Image conversion was checked with ComfyUI's
+  `qwen_image_vae.safetensors` (same weights as the official VAE up to rounding; the 8 temporal ones are not written),
+  not yet with pictures. Black Forest Labs' names have not been run on a real file. A FLUX.2 file's latent statistics (`bn.*`) are not kept.
 
 - **Kandinsky ImageSR**: converts the transformer of
   [kandinskylab/Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) (MIT), a one-step,
