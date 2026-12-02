@@ -1,0 +1,479 @@
+From a55c1799bc47643c8650b79c6e191d6c306c00e9 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 13:43:03 +0100
+Subject: [PATCH 24/26] Kandinsky SR: DiT graph checked against the PyTorch
+ reference
+
+KandinskySRDiT builds the baked-modulation ImageSR 2.0 DiT (patch embed, blocks with
+LayerNorm + table modulation, QK RMSNorm, 3D RoPE, GELU FF, xattn bias row, out layer).
+Timestep table rows are graph inputs. Adds a SwiftPM KandinskySRTests test target and
+matching Bazel swift_test entries.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Libraries/SwiftDiffusion/BUILD                |  26 ++
+ .../Sources/Models/KandinskySR.swift          | 224 ++++++++++++++++++
+ .../Tests/KandinskySRDiTTests.swift           | 162 +++++++++++++
+ Package.swift                                 |   9 +
+ 4 files changed, 421 insertions(+)
+ create mode 100644 Libraries/SwiftDiffusion/Sources/Models/KandinskySR.swift
+ create mode 100644 Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift
+
+diff --git a/Libraries/SwiftDiffusion/BUILD b/Libraries/SwiftDiffusion/BUILD
+index d641fd8..e014d29 100644
+--- a/Libraries/SwiftDiffusion/BUILD
++++ b/Libraries/SwiftDiffusion/BUILD
+@@ -71,6 +71,32 @@ swift_test(
+     ],
+ )
+ 
++swift_test(
++    name = "KandinskySRSupportTests",
++    srcs = ["Tests/KandinskySRSupportTests.swift"],
++    tags = [
++        "manual",
++        "requires-gpu",
++    ],
++    deps = [
++        ":SwiftDiffusion",
++        "@s4nnc//nnc",
++    ],
++)
++
++swift_test(
++    name = "KandinskySRDiTTests",
++    srcs = ["Tests/KandinskySRDiTTests.swift"],
++    tags = [
++        "manual",
++        "requires-gpu",
++    ],
++    deps = [
++        ":SwiftDiffusion",
++        "@s4nnc//nnc",
++    ],
++)
++
+ swift_test(
+     name = "MiniMaxH3Tests",
+     srcs = ["Tests/MiniMaxH3Tests.swift"],
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/KandinskySR.swift b/Libraries/SwiftDiffusion/Sources/Models/KandinskySR.swift
+new file mode 100644
+index 0000000..63508d8
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Sources/Models/KandinskySR.swift
+@@ -0,0 +1,224 @@
++import DiffusionMappings
++import Foundation
++import NNC
++
++/// Kandinsky ImageSR 2.0: a self-attention-only DiT whose text conditioning and block modulation are baked into
++/// per-timestep tables (`visual_modulation_table`, `xattn_bias_table`, `time_embed_table`).
++public struct KandinskySRConfiguration {
++  public var modelDim: Int
++  public var ffDim: Int
++  public var blocks: Int
++  public var headDim: Int
++  /// RoPE channels per axis (time, height, width); their sum is the head dimension.
++  public var axes: (Int, Int, Int)
++  /// Number of baked timesteps (rows of every table).
++  public var timesteps: Int
++
++  public init(
++    modelDim: Int, ffDim: Int, blocks: Int, headDim: Int, axes: (Int, Int, Int), timesteps: Int
++  ) {
++    precondition(axes.0 + axes.1 + axes.2 == headDim)
++    precondition(modelDim % headDim == 0)
++    self.modelDim = modelDim
++    self.ffDim = ffDim
++    self.blocks = blocks
++    self.headDim = headDim
++    self.axes = axes
++    self.timesteps = timesteps
++  }
++
++  public static let full = KandinskySRConfiguration(
++    modelDim: 2_560, ffDim: 10_240, blocks: 50, headDim: 128, axes: (32, 48, 48), timesteps: 26)
++
++  /// Columns per block in the modulation input: attention shift|scale|gate, feed-forward shift|scale|gate, then the
++  /// baked cross-attention bias.
++  public var modulationWidth: Int { modelDim * 7 }
++}
++
++/// RoPE for a single-frame latent of `height`×`width` latent pixels (patch 2×2), shaped [1, tokens, 1, headDim] with
++/// interleaved (cos, sin) pairs for `Functional.cmul`. Pairs go time axis first, then height, then width, as
++/// `Kandinsky5RoPE3D` concatenates them; frequencies are `get_freqs(axis / 2)` with period 10000; time position is 0.
++public func KandinskySRRotaryTable(axes: (Int, Int, Int), height: Int, width: Int) -> Tensor<Float> {
++  let patchHeight = height / 2
++  let patchWidth = width / 2
++  precondition(
++    patchHeight <= 128 && patchWidth <= 128, "Kandinsky RoPE is defined for 128 positions per axis")
++  let headDim = axes.0 + axes.1 + axes.2
++  func freqs(_ dim: Int) -> [Float] {
++    let half = dim / 2
++    return (0..<half).map { exp(-log(Float(10_000)) * Float($0) / Float(half)) }
++  }
++  let axisFreqs = [freqs(axes.0), freqs(axes.1), freqs(axes.2)]
++  var rotary = Tensor<Float>(.CPU, .NHWC(1, patchHeight * patchWidth, 1, headDim))
++  for y in 0..<patchHeight {
++    for x in 0..<patchWidth {
++      let token = y * patchWidth + x
++      let positions = [Float(0), Float(y), Float(x)]
++      var pair = 0
++      for axis in 0..<3 {
++        for freq in axisFreqs[axis] {
++          // Same FP32 product as torch.outer(pos, freq) in the reference.
++          let angle = positions[axis] * freq
++          rotary[0, token, 0, pair * 2] = cos(angle)
++          rotary[0, token, 0, pair * 2 + 1] = sin(angle)
++          pair += 1
++        }
++      }
++    }
++  }
++  return rotary
++}
++
++/// The per-block modulation input for one baked timestep: row `b` is `visual_modulation_table[b][index]` followed by
++/// `xattn_bias_table[b][index]`, shaped [blocks, 7·modelDim].
++public func KandinskySRModulationRows(
++  visualModulationTables: [Tensor<Float>], xattnBiasTables: [Tensor<Float>], index: Int
++) -> Tensor<Float> {
++  precondition(visualModulationTables.count == xattnBiasTables.count)
++  let blocks = visualModulationTables.count
++  precondition(blocks > 0)
++  let modelDim = xattnBiasTables[0].shape[1]
++  var rows = Tensor<Float>(.CPU, .WC(blocks, modelDim * 7))
++  for b in 0..<blocks {
++    let modulation = visualModulationTables[b]
++    let bias = xattnBiasTables[b]
++    precondition(modulation.shape[1] == modelDim * 6 && bias.shape[1] == modelDim)
++    precondition(index < modulation.shape[0] && index < bias.shape[0])
++    for j in 0..<(modelDim * 6) {
++      rows[b, j] = modulation[index, j]
++    }
++    for j in 0..<modelDim {
++      rows[b, modelDim * 6 + j] = bias[index, j]
++    }
++  }
++  return rows
++}
++
++private func KandinskySRBlock(
++  prefix: String, configuration: KandinskySRConfiguration, blockIndex: Int, tokens: Int
++) -> (ModelWeightMapper, Model) {
++  let x = Input()
++  let reference = Input()
++  let rotary = Input()
++  let modulation = Input()
++  let dim = configuration.modelDim
++  let headDim = configuration.headDim
++  let heads = dim / headDim
++  func row(_ j: Int) -> Model.IO {
++    modulation.reshaped(
++      [1, dim], offset: [blockIndex, j * dim], strides: [configuration.modulationWidth, 1])
++  }
++  // Modulation, gates and the residual stream stay in FP32 as in the official block; the linear layers run in the
++  // dtype of `reference` (the latent input).
++  let attentionNorm = LayerNorm(epsilon: 1e-5, axis: [1], elementwiseAffine: false)
++  let attentionIn = (attentionNorm(x) .* (1 + row(1)) + row(0)).to(of: reference)
++  let toQuery = Dense(count: dim, name: "to_query")
++  let toKey = Dense(count: dim, name: "to_key")
++  let toValue = Dense(count: dim, name: "to_value")
++  // torch.nn.RMSNorm(eps=None) uses the FP32 machine epsilon.
++  let queryNorm = RMSNorm(epsilon: Float.ulpOfOne, axis: [3], name: "query_norm")
++  let keyNorm = RMSNorm(epsilon: Float.ulpOfOne, axis: [3], name: "key_norm")
++  var queries = queryNorm(toQuery(attentionIn).reshaped([1, tokens, heads, headDim]))
++  var keys = keyNorm(toKey(attentionIn).reshaped([1, tokens, heads, headDim]))
++  let values = toValue(attentionIn).reshaped([1, tokens, heads, headDim])
++  queries = Functional.cmul(left: queries, right: rotary)
++  keys = Functional.cmul(left: keys, right: rotary)
++  let attention = ScaledDotProductAttention(scale: 1.0 / Float(headDim).squareRoot())
++  let attentionOut = attention(queries, keys, values).reshaped([tokens, dim])
++  let outLayer = Dense(count: dim, name: "out_layer")
++  var out = x + outLayer(attentionOut).to(.Float32) .* row(2)
++  out = out + row(6)
++  let feedForwardNorm = LayerNorm(epsilon: 1e-5, axis: [1], elementwiseAffine: false)
++  let feedForwardIn = (feedForwardNorm(out) .* (1 + row(4)) + row(3)).to(of: reference)
++  let ffIn = Dense(count: configuration.ffDim, noBias: true, name: "ff_in")
++  let ffOut = Dense(count: dim, noBias: true, name: "ff_out")
++  out = out + ffOut(ffIn(feedForwardIn).GELU()).to(.Float32) .* row(5)
++  let mapper: ModelWeightMapper = { _ in
++    var mapping = ModelWeightMapping()
++    for (name, dense) in [
++      ("to_query", toQuery), ("to_key", toKey), ("to_value", toValue), ("out_layer", outLayer),
++    ] {
++      mapping["\(prefix).self_attention.\(name).weight"] = [dense.weight.name]
++      mapping["\(prefix).self_attention.\(name).bias"] = [dense.bias.name]
++    }
++    mapping["\(prefix).self_attention.query_norm.weight"] = [queryNorm.weight.name]
++    mapping["\(prefix).self_attention.key_norm.weight"] = [keyNorm.weight.name]
++    mapping["\(prefix).feed_forward.in_layer.weight"] = [ffIn.weight.name]
++    mapping["\(prefix).feed_forward.out_layer.weight"] = [ffOut.weight.name]
++    return mapping
++  }
++  return (mapper, Model([x, reference, rotary, modulation], [out]))
++}
++
++/// The graph behind `KandinskySRDiT`; `exposesBlockOutputs` adds the FP32 residual after every block as extra
++/// outputs (the tests bisect against the reference with them).
++func KandinskySRDiTGraph(
++  configuration: KandinskySRConfiguration, height: Int, width: Int, exposesBlockOutputs: Bool
++) -> (Model, ModelWeightMapper) {
++  let x = Input()
++  let rotary = Input()
++  let timeEmbed = Input()
++  let modulation = Input()
++  let dim = configuration.modelDim
++  let patchHeight = height / 2
++  let patchWidth = width / 2
++  let tokens = patchHeight * patchWidth
++  // Patch features are ordered (dy, dx, channel), as Kandinsky5VisualEmbeddings flattens them.
++  let patches = x.reshaped([patchHeight, 2, patchWidth, 2, 16], format: .NHWC)
++    .permuted(0, 2, 1, 3, 4).contiguous().reshaped([tokens, 64])
++  let inLayer = Dense(count: dim, name: "x_embedder")
++  var out = inLayer(patches).to(.Float32)
++  let rotaryResized = rotary.reshaped([1, tokens, 1, configuration.headDim])
++  var mappers = [ModelWeightMapper]()
++  var blockOutputs = [Model.IO]()
++  for i in 0..<configuration.blocks {
++    let (mapper, block) = KandinskySRBlock(
++      prefix: "visual_transformer_blocks.\(i)", configuration: configuration, blockIndex: i,
++      tokens: tokens)
++    out = block(out, x, rotaryResized, modulation)
++    mappers.append(mapper)
++    blockOutputs.append(out)
++  }
++  // Out layer: shift|scale = Linear(SiLU(time_embed_table[t])), in FP32 like the checkpoint keeps it.
++  let outModulation = Dense(count: dim * 2, name: "out_modulation")
++  let shiftScale = outModulation(timeEmbed.swish())
++  let shift = shiftScale.reshaped([1, dim], offset: [0, 0], strides: [dim * 2, 1])
++  let scale = shiftScale.reshaped([1, dim], offset: [0, dim], strides: [dim * 2, 1])
++  let outNorm = LayerNorm(epsilon: 1e-5, axis: [1], elementwiseAffine: false)
++  let outIn = (outNorm(out) .* (1 + scale) + shift).to(of: x)
++  let outLayer = Dense(count: 64, name: "out_layer")
++  // Output features are ordered (channel, dy, dx), as Kandinsky5OutLayer unflattens them.
++  let unpatchified = outLayer(outIn).reshaped([1, patchHeight, patchWidth, 16, 2, 2])
++    .permuted(0, 1, 4, 2, 5, 3).contiguous().reshaped([1, height, width, 16])
++  let mapper: ModelWeightMapper = { format in
++    var mapping = ModelWeightMapping()
++    mapping["visual_embeddings.in_layer.weight"] = [inLayer.weight.name]
++    mapping["visual_embeddings.in_layer.bias"] = [inLayer.bias.name]
++    for mapper in mappers {
++      mapping.merge(mapper(format)) { v, _ in v }
++    }
++    mapping["out_layer.modulation.out_layer.weight"] = [outModulation.weight.name]
++    mapping["out_layer.modulation.out_layer.bias"] = [outModulation.bias.name]
++    mapping["out_layer.out_layer.weight"] = [outLayer.weight.name]
++    mapping["out_layer.out_layer.bias"] = [outLayer.bias.name]
++    return mapping
++  }
++  let outputs = exposesBlockOutputs ? [unpatchified] + blockOutputs : [unpatchified]
++  return (Model([x, rotary, timeEmbed, modulation], outputs), mapper)
++}
++
++/// Kandinsky ImageSR 2.0 DiT for one `height`×`width` latent tile (latent pixels).
++///
++/// Inputs, in order:
++/// - latent [1, height, width, 16], FP16 or FP32 (the linear layers run in this dtype);
++/// - rotary [1, tokens, 1, headDim] from `KandinskySRRotaryTable`, in the latent's dtype;
++/// - time embedding [1, 512] FP32: row `index` of `time_embed_table`;
++/// - modulation [blocks, 7·modelDim] FP32 from `KandinskySRModulationRows` for the same `index`;
++/// where `index` comes from `KandinskySRTimesteps.index(forStrength:)`. Output: the prediction [1, height, width, 16]
++/// in the latent's dtype. The mapper takes the official (diffusers) parameter names; the tables are not parameters.
++public func KandinskySRDiT(configuration: KandinskySRConfiguration, height: Int, width: Int) -> (
++  Model, ModelWeightMapper
++) {
++  return KandinskySRDiTGraph(
++    configuration: configuration, height: height, width: width, exposesBlockOutputs: false)
++}
+diff --git a/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift b/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift
+new file mode 100644
+index 0000000..7efdd88
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift
+@@ -0,0 +1,162 @@
++import Foundation
++import NNC
++import XCTest
++
++@testable import Diffusion
++
++final class KandinskySRDiTTests: XCTestCase {
++  private static let tiny = KandinskySRConfiguration(
++    modelDim: 256, ffDim: 1024, blocks: 2, headDim: 64, axes: (16, 24, 24), timesteps: 3)
++
++  private func loadReference() throws -> SafeTensors {
++    guard let dir = ProcessInfo.processInfo.environment["KANDINSKY_REF_DIR"] else {
++      throw XCTSkip("KANDINSKY_REF_DIR not set")
++    }
++    let url = URL(fileURLWithPath: dir).appendingPathComponent("ref_tiny.safetensors")
++    return try XCTUnwrap(SafeTensors(url: url), "cannot open \(url.path)")
++  }
++
++  private func tensor(_ archive: SafeTensors, _ key: String) throws -> Tensor<Float> {
++    let descriptor = try XCTUnwrap(archive.states[key], "missing \(key)")
++    return try archive.with(descriptor) { Tensor<Float>(from: $0).copied() }
++  }
++
++  private func maxAbsDiff(_ a: Tensor<Float>, _ b: Tensor<Float>) -> Float {
++    let count = a.shape.reduce(1, *)
++    XCTAssertEqual(count, b.shape.reduce(1, *))
++    var worst: Float = 0
++    a.withUnsafeBytes { ab in
++      b.withUnsafeBytes { bb in
++        let ap = ab.bindMemory(to: Float.self)
++        let bp = bb.bindMemory(to: Float.self)
++        for i in 0..<count {
++          let d = abs(ap[i] - bp[i])
++          worst = d.isNaN ? .infinity : max(worst, d)
++        }
++      }
++    }
++    return worst
++  }
++
++  private func maxAbs(_ a: Tensor<Float>) -> Float {
++    var worst: Float = 0
++    a.withUnsafeBytes { for v in $0.bindMemory(to: Float.self) { worst = max(worst, abs(v)) } }
++    return worst
++  }
++
++  func testRotaryTableMatchesReference() throws {
++    let archive = try loadReference()
++    let reference = try tensor(archive, "rope")  // [1, 64, 1, 32, 2, 2]: [[cos, -sin], [sin, cos]]
++    let rotary = KandinskySRRotaryTable(axes: (16, 24, 24), height: 16, width: 16)
++    XCTAssertEqual(rotary.shape.map { $0 }, [1, 64, 1, 64])
++    let flat = reference.reshaped(.NC(64, 32 * 4))
++    var worst: Float = 0
++    for n in 0..<64 {
++      for p in 0..<32 {
++        worst = max(worst, abs(rotary[0, n, 0, p * 2] - flat[n, p * 4]))
++        worst = max(worst, abs(rotary[0, n, 0, p * 2 + 1] - flat[n, p * 4 + 2]))
++        worst = max(worst, abs(-rotary[0, n, 0, p * 2 + 1] - flat[n, p * 4 + 1]))
++        worst = max(worst, abs(rotary[0, n, 0, p * 2] - flat[n, p * 4 + 3]))
++      }
++    }
++    print("KANDINSKY_SR rope maxabs \(worst)")
++    XCTAssertLessThan(worst, 1e-6)
++  }
++
++  private func run(fp16: Bool, file: StaticString = #filePath, line: UInt = #line) throws {
++    let archive = try loadReference()
++    let configuration = Self.tiny
++    let graph = DynamicGraph()
++    let storePath = NSTemporaryDirectory() + "kandinsky_sr_tiny_\(UUID().uuidString).ckpt"
++    defer { try? FileManager.default.removeItem(atPath: storePath) }
++    let latent = try tensor(archive, "input_latent").reshaped(.NHWC(1, 16, 16, 16))
++    let rotary = KandinskySRRotaryTable(axes: configuration.axes, height: 16, width: 16)
++    let timeTable = try tensor(archive, "time_embed_table")
++    let modulationTables = try (0..<configuration.blocks).map {
++      try tensor(archive, "visual_transformer_blocks.\($0).visual_modulation_table")
++    }
++    let biasTables = try (0..<configuration.blocks).map {
++      try tensor(archive, "visual_transformer_blocks.\($0).xattn_bias_table")
++    }
++    let tolerance: Float = fp16 ? 2e-2 : 1e-4
++    try graph.withNoGrad {
++      let (dit, mapper) = KandinskySRDiTGraph(
++        configuration: configuration, height: 16, width: 16, exposesBlockOutputs: true)
++      func inputs(index: Int) -> [DynamicGraph.AnyTensor] {
++        var timeEmbed = Tensor<Float>(.CPU, .WC(1, timeTable.shape[1]))
++        for j in 0..<timeTable.shape[1] { timeEmbed[0, j] = timeTable[index, j] }
++        let modulation = KandinskySRModulationRows(
++          visualModulationTables: modulationTables, xattnBiasTables: biasTables, index: index)
++        let x: DynamicGraph.AnyTensor =
++          fp16
++          ? graph.variable(Tensor<Float16>(from: latent).toGPU(0))
++          : graph.variable(latent.toGPU(0))
++        let rot: DynamicGraph.AnyTensor =
++          fp16
++          ? graph.variable(Tensor<Float16>(from: rotary).toGPU(0))
++          : graph.variable(rotary.toGPU(0))
++        return [
++          x, rot, graph.variable(timeEmbed.toGPU(0)), graph.variable(modulation.toGPU(0)),
++        ]
++      }
++      dit.compile(inputs: inputs(index: 0))
++      // Write the reference weights through the mapper, then read them into the model.
++      let mapping = mapper(.diffusers)
++      var consumed = Set<String>()
++      graph.openStore(storePath) { store in
++        for (key, element) in mapping {
++          guard let descriptor = archive.states[key] else {
++            XCTFail("reference lacks \(key)", file: file, line: line)
++            continue
++          }
++          consumed.insert(key)
++          let weight = try! archive.with(descriptor) { Tensor<Float>(from: $0).copied() }
++          let rename: (String) -> String = { "__dit__[\($0)]" }
++          if fp16 && !key.hasPrefix("out_layer.modulation.") {
++            element.write(
++              graph: graph, to: store, tensor: Tensor<Float16>(from: weight), format: element.format,
++              isDiagonalUp: false, isDiagonalDown: false, renamer: rename)
++          } else {
++            element.write(
++              graph: graph, to: store, tensor: weight, format: element.format,
++              isDiagonalUp: false, isDiagonalDown: false, renamer: rename)
++          }
++        }
++        try! store.read("dit", model: dit, strict: true)
++      }
++      let unmapped = archive.states.keys.filter {
++        !consumed.contains($0) && !$0.hasPrefix("t") && !$0.hasPrefix("official_")
++          && !$0.hasSuffix("_table") && !["input_latent", "emb", "rope"].contains($0)
++      }
++      XCTAssertEqual(unmapped.sorted(), [], "parameters without mapping", file: file, line: line)
++      for index in 0..<3 {
++        let tensors = inputs(index: index)
++        let outputs = dit(inputs: tensors[0], Array(tensors[1...]))
++        let output =
++          fp16
++          ? Tensor<Float>(from: outputs[0].as(of: Float16.self).rawValue.toCPU())
++          : outputs[0].as(of: Float.self).rawValue.toCPU()
++        let expected = try tensor(archive, "t\(index)_output")
++        let outputDiff = maxAbsDiff(output, expected)
++        var line = "KANDINSKY_SR \(fp16 ? "fp16" : "fp32") t\(index) output maxabs \(outputDiff) (ref absmax \(maxAbs(expected)))"
++        for b in 0..<configuration.blocks {
++          let block = outputs[1 + b].as(of: Float.self).rawValue.toCPU()
++          let expectedBlock = try tensor(archive, "t\(index)_after_block\(b)")
++          let blockDiff = maxAbsDiff(block, expectedBlock)
++          line += " block\(b) maxabs \(blockDiff) (absmax \(maxAbs(block)))"
++          XCTAssertLessThan(blockDiff, tolerance, "t\(index) block \(b)")
++        }
++        print(line)
++        XCTAssertLessThan(outputDiff, tolerance, "t\(index) output")
++      }
++    }
++  }
++
++  func testTinyDiTMatchesReference() throws {
++    try run(fp16: false)
++  }
++
++  func testTinyDiTMatchesReferenceFP16() throws {
++    try run(fp16: true)
++  }
++}
+diff --git a/Package.swift b/Package.swift
+index b4c20c6..2046b10 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -658,6 +658,15 @@ let package = Package(
+       ],
+       path: "Libraries/MediaGenerationKit/Sources"
+     ),
++    .testTarget(
++      name: "KandinskySRTests",
++      dependencies: [
++        "Diffusion",
++        .product(name: "NNC", package: "s4nnc"),
++      ],
++      path: "Libraries/SwiftDiffusion/Tests",
++      sources: ["KandinskySRSupportTests.swift", "KandinskySRDiTTests.swift"]
++    ),
+   ]
+ )
+ 
+-- 
+2.54.0 (Apple Git-157)
+

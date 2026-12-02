@@ -1,0 +1,77 @@
+From 41cd5cd306ff0ef6b5b322067b6a3375093f7944 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 13:36:12 +0100
+Subject: [PATCH 23/26] Kandinsky SR: tighten baked timestep tolerance to 5e-4,
+ split oracle window test
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Models/KandinskySRSupport.swift      | 10 +++++-----
+ .../Tests/KandinskySRSupportTests.swift          | 16 +++++++++++++++-
+ 2 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift b/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+index b4daf88..34da7df 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+@@ -19,8 +19,8 @@ public enum KandinskySRTimesteps {
+     0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38,
+   ]
+ 
+-  /// Index of the nearest baked timestep. Throws when `strength` is not within half the local
+-  /// spacing of a baked value (0.5 and 0.0 are refused).
++  /// Index of the nearest baked timestep. Throws when `strength` is more than 5e-4 from every
++  /// baked value (0.5 and 0.0 are refused).
+   public static func index(forStrength strength: Float) throws -> Int {
+     var best = 0
+     var bestDistance = Float.greatestFiniteMagnitude
+@@ -31,9 +31,9 @@ public enum KandinskySRTimesteps {
+         best = i
+       }
+     }
+-    // Tolerance: the Float32 rounding of a user typed value (e.g. 0.2256 vs 0.2255) is accepted,
+-    // anything farther than 0.001 from every baked value is not.
+-    guard bestDistance <= 0.001 else {
++    // Tolerance 5e-4: far below the minimum spacing between baked values and above Float32
++    // round-trip error of a user typed value (e.g. 0.2256 vs 0.2255 is accepted).
++    guard bestDistance <= 5e-4 else {
+       throw KandinskySRError.unbakedTimestep(requested: strength, allowed: baked)
+     }
+     return best
+diff --git a/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift b/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift
+index ebb6dbc..14f997c 100644
+--- a/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift
++++ b/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift
+@@ -20,6 +20,17 @@ final class KandinskySRSupportTests: XCTestCase {
+     XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: Float(0.1885)), 15)
+     XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: Float(0.2256)), 18)
+     XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: 0.244), 19)
++    XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: 0.0504), 6)
++  }
++
++  func testIndexRefusesValuesJustOffBakedOnes() {
++    for value: Float in [0.0507, 0.2447] {
++      XCTAssertThrowsError(try KandinskySRTimesteps.index(forStrength: value)) { error in
++        guard case KandinskySRError.unbakedTimestep = error else {
++          return XCTFail("wrong error \(error)")
++        }
++      }
++    }
+   }
+ 
+   func testIndexRefusesUnbakedValue() {
+@@ -72,7 +83,10 @@ final class KandinskySRSupportTests: XCTestCase {
+     // Bottom/right halves still taper to 0 at the far edge region start.
+     XCTAssertLessThan(corner[1023 * tile + 1023], 1e-3)
+ 
+-    guard ProcessInfo.processInfo.environment["KANDINSKY_REF_DIR"] != nil else { return }
++  }
++
++  func testWindowMatchesOracle() throws {
++    let tile = 1024
+     let ref = try loadReference()
+     let big = try XCTUnwrap(ref["window_1024"] as? [String: Any])
+     for (name, entry) in big {
+-- 
+2.54.0 (Apple Git-157)
+

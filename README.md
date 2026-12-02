@@ -1,6 +1,6 @@
 # Model Converter
 
-A small macOS app with six tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
+A small macOS app with seven tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
 registers them in the models folder's `custom.json`:
 
 - **Fibo 2.0 Edit Turbo**: merges the two transformer files of [briaai/Fibo-2.0-edit-turbo](https://huggingface.co/briaai/Fibo-2.0-edit-turbo),
@@ -32,6 +32,13 @@ registers them in the models folder's `custom.json`:
   (same tensors, shapes and format; the Qwen conversion also with pictures) with Ostris's H3 VAE and a Qwen Image 2.1
   texture-fix VAE.
 
+- **Kandinsky ImageSR**: converts the transformer of
+  [kandinskylab/Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) (MIT), a one-step,
+  prompt-free image upscaler, and quantizes it to 8-bit S. Download one file (`transformer/diffusion_pytorch_model.safetensors`,
+  about 8 GB); the result is about 4 GB (8-bit S) or 8 GB (f16). It uses the FLUX VAE `flux_1_vae_f16.ckpt`, which must
+  already be in the models folder. It will run only on a Draw Things engine fork server with Kandinsky ImageSR support,
+  which is still being written; the tab has only been tested with stand-in tools.
+
 The Any-safetensors and MiniMax H3 tabs are new in 1.1 and have only been tested with stand-in tools, not on real weights.
 
 **Licence.** Fibo 2.0 is CC BY-NC 4.0 (non-commercial, credit to Bria). The app contains and downloads no weights: you log in
@@ -54,7 +61,9 @@ swift test                # merge, custom.json and pipeline (with stand-in tools
 ```
 The conversion tools are built from the Draw Things fork checkout (`FORK`, default `~/Software developement/DT Hub/Developer-krea2/fork-ming-layer`, branch
 `dthub-engine`: SwiftPM targets `ModelConverter` and `QuantI8x`, an i8x variant of the fork's `ModelQuantizer` that also knows
-the MiniMax H3 Image and Ming-Image rules). The patches are in `Third-party/`. The tools are copied into the app (`Contents/Helpers`).
+the MiniMax H3 Image and Ming-Image rules). The patches are in `Third-party/`. The Kandinsky ImageSR tab
+needs tools built from the fork's `kandinsky-sr` branch (`FORK=…/Developer-krea2/fork-kandinsky Scripts/build-app.sh`);
+with the default checkout its conversion fails. The tools are copied into the app (`Contents/Helpers`).
 
 ## Credits and third-party tools
 

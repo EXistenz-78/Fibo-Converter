@@ -1,0 +1,254 @@
+From 1d489fb454c2d1c2904e78fd106b7239e149249a Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 13:34:37 +0100
+Subject: [PATCH 22/26] Kandinsky SR: baked timestep lookup and tiling helpers
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Models/KandinskySRSupport.swift   |  87 +++++++++++
+ .../Tests/KandinskySRSupportTests.swift       | 139 ++++++++++++++++++
+ 2 files changed, 226 insertions(+)
+ create mode 100644 Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+ create mode 100644 Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift
+
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift b/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+new file mode 100644
+index 0000000..b4daf88
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Sources/Models/KandinskySRSupport.swift
+@@ -0,0 +1,87 @@
++import Foundation
++
++public enum KandinskySRError: Error, CustomStringConvertible {
++  case unbakedTimestep(requested: Float, allowed: [Float])
++
++  public var description: String {
++    switch self {
++    case .unbakedTimestep(let requested, let allowed):
++      return
++        "Kandinsky ImageSR only supports the baked timesteps \(allowed.map { "\($0)" }.joined(separator: ", ")); got \(requested)."
++    }
++  }
++}
++
++public enum KandinskySRTimesteps {
++  /// The 26 timesteps the official checkpoint bakes modulation tables for (table row = index).
++  public static let baked: [Float] = [
++    0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17,
++    0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38,
++  ]
++
++  /// Index of the nearest baked timestep. Throws when `strength` is not within half the local
++  /// spacing of a baked value (0.5 and 0.0 are refused).
++  public static func index(forStrength strength: Float) throws -> Int {
++    var best = 0
++    var bestDistance = Float.greatestFiniteMagnitude
++    for (i, value) in baked.enumerated() {
++      let distance = abs(value - strength)
++      if distance < bestDistance {
++        bestDistance = distance
++        best = i
++      }
++    }
++    // Tolerance: the Float32 rounding of a user typed value (e.g. 0.2256 vs 0.2255) is accepted,
++    // anything farther than 0.001 from every baked value is not.
++    guard bestDistance <= 0.001 else {
++      throw KandinskySRError.unbakedTimestep(requested: strength, allowed: baked)
++    }
++    return best
++  }
++}
++
++public enum KandinskySRTiling {
++  public static let tile = 1024
++  public static let stride = 768
++
++  /// Port of the official `tile_positions`.
++  public static func positions(length: Int, tile: Int, stride: Int) -> [Int] {
++    if length <= tile { return [0] }
++    var result = Swift.stride(from: 0, to: length - tile, by: stride).map { $0 }
++    if result[result.count - 1] + tile < length {
++      result.append(length - tile)
++    }
++    return result
++  }
++
++  /// Length after replicate-padding up to a minimum of one tile.
++  public static func paddedLength(_ length: Int, tile: Int) -> Int {
++    return max(length, tile)
++  }
++
++  /// Port of the official `boundary_aware_window`, `tile` x `tile`, row-major.
++  public static func window(tile: Int, top: Bool, bottom: Bool, left: Bool, right: Bool) -> [Float]
++  {
++    return window(height: tile, width: tile, top: top, bottom: bottom, left: left, right: right)
++  }
++
++  public static func window(
++    height: Int, width: Int, top: Bool, bottom: Bool, left: Bool, right: Bool
++  ) -> [Float] {
++    func profile(_ n: Int, first: Bool, second: Bool) -> [Float] {
++      var w = (0..<n).map { i -> Float in
++        Float(0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(n)))
++      }
++      if first { for i in 0..<(n / 2) { w[i] = 1 } }
++      if second { for i in (n / 2)..<n { w[i] = 1 } }
++      return w
++    }
++    let wy = profile(height, first: top, second: bottom)
++    let wx = profile(width, first: left, second: right)
++    var result = [Float](repeating: 0, count: height * width)
++    for y in 0..<height {
++      for x in 0..<width { result[y * width + x] = wy[y] * wx[x] }
++    }
++    return result
++  }
++}
+diff --git a/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift b/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift
+new file mode 100644
+index 0000000..ebb6dbc
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Tests/KandinskySRSupportTests.swift
+@@ -0,0 +1,139 @@
++import Foundation
++import XCTest
++
++#if canImport(Diffusion)
++  @testable import Diffusion
++#endif
++
++final class KandinskySRSupportTests: XCTestCase {
++  private func loadReference() throws -> [String: Any] {
++    guard let dir = ProcessInfo.processInfo.environment["KANDINSKY_REF_DIR"] else {
++      throw XCTSkip("KANDINSKY_REF_DIR not set")
++    }
++    let data = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("ref_tiling.json"))
++    return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
++  }
++
++  func testIndexTakesNearestBakedValue() throws {
++    XCTAssertEqual(KandinskySRTimesteps.baked.count, 26)
++    XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: 0.05), 6)
++    XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: Float(0.1885)), 15)
++    XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: Float(0.2256)), 18)
++    XCTAssertEqual(try KandinskySRTimesteps.index(forStrength: 0.244), 19)
++  }
++
++  func testIndexRefusesUnbakedValue() {
++    for value: Float in [0.5, 0.0] {
++      XCTAssertThrowsError(try KandinskySRTimesteps.index(forStrength: value)) { error in
++        guard case KandinskySRError.unbakedTimestep(let requested, let allowed) = error else {
++          return XCTFail("wrong error \(error)")
++        }
++        XCTAssertEqual(requested, value)
++        XCTAssertEqual(allowed.count, 26)
++        let message = "\(error)"
++        XCTAssertTrue(message.contains("0.005"), message)
++        XCTAssertTrue(message.contains("0.38"), message)
++      }
++    }
++  }
++
++  func testPositionsMatchOfficial() throws {
++    XCTAssertEqual(KandinskySRTiling.tile, 1024)
++    XCTAssertEqual(KandinskySRTiling.stride, 768)
++    XCTAssertEqual(KandinskySRTiling.positions(length: 2048, tile: 1024, stride: 768), [0, 768, 1024])
++    XCTAssertEqual(KandinskySRTiling.positions(length: 1024, tile: 1024, stride: 768), [0])
++    XCTAssertEqual(KandinskySRTiling.positions(length: 700, tile: 1024, stride: 768), [0])
++    XCTAssertEqual(KandinskySRTiling.positions(length: 1500, tile: 1024, stride: 768), [0, 476])
++    XCTAssertEqual(
++      KandinskySRTiling.positions(length: 4096, tile: 1024, stride: 768),
++      [0, 768, 1536, 2304, 3072])
++    let ref = try loadReference()
++    let table = try XCTUnwrap(ref["tile_positions"] as? [String: [Int]])
++    for (length, expected) in table {
++      XCTAssertEqual(
++        KandinskySRTiling.positions(length: Int(length)!, tile: 1024, stride: 768), expected,
++        "length \(length)")
++    }
++    let perFactor = try XCTUnwrap(ref["per_factor"] as? [String: Any])
++    XCTAssertFalse(perFactor.isEmpty)
++  }
++
++  func testWindowIsBoundaryAware() throws {
++    let tile = 1024
++    let interior = KandinskySRTiling.window(
++      tile: tile, top: false, bottom: false, left: false, right: false)
++    XCTAssertEqual(interior.count, tile * tile)
++    XCTAssertEqual(interior[0], 0, accuracy: 1e-7)
++    XCTAssertEqual(interior[512 * tile + 512], 1, accuracy: 1e-6)
++    let corner = KandinskySRTiling.window(
++      tile: tile, top: true, bottom: false, left: true, right: false)
++    XCTAssertEqual(corner[0], 1, accuracy: 1e-7)
++    XCTAssertEqual(corner[100 * tile + 200], 1, accuracy: 1e-7)
++    // Bottom/right halves still taper to 0 at the far edge region start.
++    XCTAssertLessThan(corner[1023 * tile + 1023], 1e-3)
++
++    guard ProcessInfo.processInfo.environment["KANDINSKY_REF_DIR"] != nil else { return }
++    let ref = try loadReference()
++    let big = try XCTUnwrap(ref["window_1024"] as? [String: Any])
++    for (name, entry) in big {
++      let e = try XCTUnwrap(entry as? [String: Any])
++      let w = KandinskySRTiling.window(
++        tile: tile, top: name.contains("T"), bottom: name.contains("B"),
++        left: name.contains("L"), right: name.contains("R"))
++      let sum = try XCTUnwrap(e["sum"] as? Double)
++      XCTAssertEqual(w.reduce(0.0) { $0 + Double($1) }, sum, accuracy: max(1e-2, sum * 1e-6), name)
++      let spot = try XCTUnwrap(e["spot"] as? [String: Double])
++      for (key, value) in spot {
++        let parts = key.split(separator: ",").map { Int($0)! }
++        XCTAssertEqual(Double(w[parts[0] * tile + parts[1]]), value, accuracy: 1e-6, "\(name) \(key)")
++      }
++      let cols = try XCTUnwrap(e["cols"] as? [String: [Double]])
++      for (c, values) in cols {
++        let x = Int(c)!
++        for y in 0..<tile {
++          XCTAssertEqual(Double(w[y * tile + x]), values[y], accuracy: 1e-6, "\(name) col \(c) row \(y)")
++        }
++      }
++      let rows = try XCTUnwrap(e["rows"] as? [String: [Double]])
++      for (r, values) in rows {
++        let y = Int(r)!
++        for x in 0..<tile {
++          XCTAssertEqual(Double(w[y * tile + x]), values[x], accuracy: 1e-6, "\(name) row \(r) col \(x)")
++        }
++      }
++    }
++    let small = try XCTUnwrap(ref["window_small"] as? [String: [[Double]]])
++    for (key, expected) in small {
++      let parts = key.split(separator: "_")
++      let dims = parts[0].split(separator: "x").map { Int($0)! }
++      let flags = parts.count > 1 ? String(parts[1]) : ""
++      let w = KandinskySRTiling.window(
++        height: dims[0], width: dims[1], top: flags.contains("T"), bottom: flags.contains("B"),
++        left: flags.contains("L"), right: flags.contains("R"))
++      XCTAssertEqual(w.count, dims[0] * dims[1])
++      for y in 0..<dims[0] {
++        for x in 0..<dims[1] {
++          XCTAssertEqual(Double(w[y * dims[1] + x]), expected[y][x], accuracy: 1e-6, "\(key) \(y),\(x)")
++        }
++      }
++    }
++  }
++
++  func testEveryPixelCovered() {
++    let tile = 1024
++    for length in [1000, 1500, 1777] {
++      let padded = KandinskySRTiling.paddedLength(length, tile: tile)
++      XCTAssertEqual(padded, max(length, tile))
++      let pos = KandinskySRTiling.positions(length: padded, tile: tile, stride: 768)
++      // Separable: coverage along one axis with boundary flags as the pipeline sets them.
++      var sum = [Float](repeating: 0, count: padded)
++      for (i, p) in pos.enumerated() {
++        let w = KandinskySRTiling.window(
++          tile: tile, top: i == 0, bottom: i == pos.count - 1, left: true, right: true)
++        // Row profile at the centre column (wx == 1 there).
++        for r in 0..<tile { sum[p + r] += w[r * tile + 512] }
++      }
++      for (i, v) in sum.enumerated() { XCTAssertGreaterThan(v, 0, "length \(length) pixel \(i)") }
++    }
++  }
++}
+-- 
+2.54.0 (Apple Git-157)
+

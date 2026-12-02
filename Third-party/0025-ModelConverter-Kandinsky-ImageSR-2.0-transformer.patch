@@ -1,0 +1,643 @@
+From a2d0075bb93c93aa7e1f99a9b32ce23673b9675b Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 14:50:50 +0100
+Subject: [PATCH 25/26] ModelConverter: Kandinsky ImageSR 2.0 transformer
+
+--kandinsky-sr writes FP16 weights (out-layer modulation and the baked tables in FP32)
+under the KandinskySRDiT mapper names, checks every name and shape before writing,
+removes a partial output on error and prints the per-block absmax. QuantI8x gets a
+kandinsky_sr mode (8-bit blocks; embedder, final projection, tables stay as they are).
+Four end-to-end tests on the tiny reference.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift           | 210 ++++++++++++++
+ Apps/QuantI8x/Quantizer.swift                 |  47 ++-
+ Libraries/SwiftDiffusion/BUILD                |  13 +
+ .../Tests/KandinskySRConverterTests.swift     | 272 ++++++++++++++++++
+ Package.swift                                 |   5 +-
+ 5 files changed, 545 insertions(+), 2 deletions(-)
+ create mode 100644 Libraries/SwiftDiffusion/Tests/KandinskySRConverterTests.swift
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 2c03c41..0cc8378 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -59,6 +59,12 @@ struct Converter: ParsableCommand {
+       "Convert Ming-Image's vision tower and image projection (image editing): --file is ComfyUI's ming_image_0.1_ling_mini_2.0_bf16.safetensors. Writes <name>_f16.ckpt."
+   )
+   var mingVision = false
++  @Flag(
++    name: .customLong("kandinsky-sr"),
++    help:
++      "Convert the Kandinsky ImageSR 2.0 transformer: --file is its diffusers safetensors (transformer/diffusion_pytorch_model.safetensors; block count and table rows are read from it). Writes <name>_f16.ckpt: FP16 weights and FP32 tables (names are listed above the conversion code)."
++  )
++  var kandinskySR = false
+ 
+   private struct Specification: Codable {
+     var name: String
+@@ -102,6 +108,10 @@ struct Converter: ParsableCommand {
+       try convertMingVision()
+       return
+     }
++    if kandinskySR {
++      try convertKandinskySR()
++      return
++    }
+     let fileName = Importer.cleanup(filename: name)
+     let importer = ModelImporter(
+       filePath: file, modelName: fileName,
+@@ -803,6 +813,206 @@ struct Converter: ParsableCommand {
+     return try handle.read(upToCount: offsets[1] - offsets[0]) ?? Data()
+   }
+ 
++  // MARK: Kandinsky ImageSR 2.0 transformer
++  //
++  // `--kandinsky-sr` writes `<name>_f16.ckpt` with these tensors (Task 5's generator reads them):
++  //
++  //   __dit__[t-...]                              The graph's weights, written through the mapper of
++  //                                               `KandinskySRDiT` (official diffusers names in, `__dit__`
++  //                                               names out): FP16, except the out layer's modulation
++  //                                               (`out_modulation`, 2 tensors), which stays FP32 as in the
++  //                                               official checkpoint. Load with `store.read("dit", ...)`.
++  //   kandinsky_sr.visual_modulation_table.<b>    FP32 [timesteps, 6 * modelDim], one per block b: attention
++  //                                               shift|scale|gate, feed-forward shift|scale|gate per timestep.
++  //   kandinsky_sr.xattn_bias_table.<b>           FP32 [timesteps, modelDim], one per block b: the baked
++  //                                               cross-attention bias per timestep.
++  //   kandinsky_sr.time_embed_table               FP32 [timesteps, 512]: the baked time embedding per timestep.
++  //
++  // The tables are plain tensors outside the mapper. `KandinskySRModulationRows` builds the graph's modulation input
++  // [blocks, 7 * modelDim] for one timestep row from the first two; the third is the graph's time-embedding input.
++  // Block count, table rows, widths and head size are read from the file, never assumed.
++
++  private enum KandinskySRError: Error, CustomStringConvertible {
++    case cannotOpenFile(String)
++    case missing([String])
++    case unexpectedShape(String, [Int], [Int])
++    case unsupported(String)
++
++    var description: String {
++      switch self {
++      case .cannotOpenFile(let file): return "Cannot open \(file) as a safetensors file."
++      case .missing(let names):
++        return
++          "The Kandinsky ImageSR file lacks \(names.count) tensors: \(names.prefix(5).joined(separator: ", "))."
++      case .unexpectedShape(let key, let found, let expected):
++        return "The tensor \(key) has shape \(found), expected \(expected)."
++      case .unsupported(let reason): return "Not a Kandinsky ImageSR 2.0 transformer: \(reason)."
++      }
++    }
++  }
++
++  private func convertKandinskySR() throws {
++    guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: file)) else {
++      throw KandinskySRError.cannotOpenFile(file)
++    }
++    let states = safeTensors.states
++    func shape(_ key: String) throws -> [Int] {
++      guard let descriptor = states[key] else { throw KandinskySRError.missing([key]) }
++      return Array(descriptor.shape)
++    }
++    // Block count: the indices of `visual_transformer_blocks.N.` must be 0..<count.
++    let blockPrefix = "visual_transformer_blocks."
++    let indices = Set(
++      states.keys.compactMap { key -> Int? in
++        guard key.hasPrefix(blockPrefix) else { return nil }
++        return Int(key.dropFirst(blockPrefix.count).prefix { $0 != "." })
++      })
++    guard let last = indices.max(), indices.count == last + 1 else {
++      throw KandinskySRError.unsupported("the transformer blocks are not numbered 0..<n")
++    }
++    let blocks = last + 1
++    let modelDim = try shape("visual_embeddings.in_layer.weight")[0]
++    let ffDim = try shape("\(blockPrefix)0.feed_forward.in_layer.weight")[0]
++    let headDim = try shape("\(blockPrefix)0.self_attention.query_norm.weight")[0]
++    let timeShape = try shape("time_embed_table")
++    let timesteps = timeShape[0]
++    let timeDim = timeShape[1]
++    guard headDim % 8 == 0, modelDim % headDim == 0, timeDim == 512 else {
++      throw KandinskySRError.unsupported(
++        "model width \(modelDim), head size \(headDim), time embedding \(timeDim)")
++    }
++    let configuration = KandinskySRConfiguration(
++      modelDim: modelDim, ffDim: ffDim, blocks: blocks, headDim: headDim,
++      axes: (headDim / 4, headDim * 3 / 8, headDim * 3 / 8), timesteps: timesteps)
++    // The expected shape of every tensor, from the configuration.
++    func expectedShape(_ key: String) -> [Int]? {
++      if key == "visual_embeddings.in_layer.weight" { return [modelDim, 64] }
++      if key == "visual_embeddings.in_layer.bias" { return [modelDim] }
++      if key == "time_embed_table" { return [timesteps, timeDim] }
++      if key == "out_layer.modulation.out_layer.weight" { return [modelDim * 2, timeDim] }
++      if key == "out_layer.modulation.out_layer.bias" { return [modelDim * 2] }
++      if key == "out_layer.out_layer.weight" { return [64, modelDim] }
++      if key == "out_layer.out_layer.bias" { return [64] }
++      guard key.hasPrefix(blockPrefix) else { return nil }
++      let rest = key.dropFirst(blockPrefix.count).drop { $0 != "." }.dropFirst()
++      switch String(rest) {
++      case "visual_modulation_table": return [timesteps, modelDim * 6]
++      case "xattn_bias_table": return [timesteps, modelDim]
++      case "feed_forward.in_layer.weight": return [ffDim, modelDim]
++      case "feed_forward.out_layer.weight": return [modelDim, ffDim]
++      case "self_attention.query_norm.weight", "self_attention.key_norm.weight": return [headDim]
++      default:
++        guard rest.hasPrefix("self_attention.") else { return nil }
++        if rest.hasSuffix(".weight") { return [modelDim, modelDim] }
++        if rest.hasSuffix(".bias") { return [modelDim] }
++        return nil
++      }
++    }
++    // The mapper only gives names and layouts, and it needs a compiled model. They do not depend on any width, so a
++    // miniature graph with the file's block count (16x16 latent, widths 64) is compiled instead of the 5 GB one.
++    let graph = DynamicGraph()
++    let miniature = KandinskySRConfiguration(
++      modelDim: 64, ffDim: 64, blocks: blocks, headDim: 32, axes: (8, 12, 12), timesteps: 1)
++    let (miniatureModel, mapper) = KandinskySRDiT(configuration: miniature, height: 16, width: 16)
++    graph.withNoGrad {
++      miniatureModel.compile(
++        inputs: graph.variable(Tensor<Float>(.CPU, .NHWC(1, 16, 16, 16))),
++        graph.variable(KandinskySRRotaryTable(axes: miniature.axes, height: 16, width: 16)),
++        graph.variable(Tensor<Float>(.CPU, .WC(1, 512))),
++        graph.variable(Tensor<Float>(.CPU, .WC(blocks, miniature.modulationWidth))))
++    }
++    let mapping = mapper(.diffusers)
++    var tables = [(key: String, target: String)]()
++    for b in 0..<blocks {
++      for table in ["visual_modulation_table", "xattn_bias_table"] {
++        tables.append(("\(blockPrefix)\(b).\(table)", "kandinsky_sr.\(table).\(b)"))
++      }
++    }
++    tables.append(("time_embed_table", "kandinsky_sr.time_embed_table"))
++    // Every name is checked before anything is written.
++    let required = Array(mapping.keys) + tables.map { $0.key }
++    let missing = required.filter { states[$0] == nil }.sorted()
++    guard missing.isEmpty else { throw KandinskySRError.missing(missing) }
++    for key in required.sorted() {
++      guard let expected = expectedShape(key) else {
++        throw KandinskySRError.unsupported("no shape known for \(key)")
++      }
++      let found = try shape(key)
++      guard found == expected else { throw KandinskySRError.unexpectedShape(key, found, expected) }
++    }
++    let fileName = Importer.cleanup(filename: name)
++    let outputPath = URL(fileURLWithPath: outputDirectory)
++      .appendingPathComponent("\(fileName)_f16.ckpt").path
++    var absmax = [String: Float]()
++    func track(_ tensor: Tensor<Float>, _ group: String) {
++      let count = tensor.shape.reduce(1, *)
++      let value = tensor.withUnsafeBytes { raw -> Float in
++        var worst: Float = 0
++        for v in raw.bindMemory(to: Float.self).prefix(count) { worst = max(worst, abs(v)) }
++        return worst
++      }
++      absmax[group] = max(absmax[group] ?? 0, value)
++    }
++    var written = 0
++    do {
++      try graph.openStore(outputPath) { store in
++        store.removeAll()
++        try store.withTransaction {
++          for (key, element) in mapping.sorted(by: { $0.key < $1.key }) {
++            guard let descriptor = states[key] else { throw KandinskySRError.missing([key]) }
++            let weight = try safeTensors.with(descriptor) { Tensor<Float>(from: $0).toCPU() }
++            let group =
++              key.hasPrefix(blockPrefix)
++              ? "block \(String(key.dropFirst(blockPrefix.count).prefix { $0 != "." })) weights"
++              : "outside the blocks"
++            track(weight, group)
++            // The out layer's modulation stays FP32, as in the official checkpoint.
++            if key.hasPrefix("out_layer.modulation.") {
++              element.write(
++                graph: graph, to: store, tensor: weight, format: element.format,
++                isDiagonalUp: false, isDiagonalDown: false
++              ) { "__dit__[\($0)]" }
++            } else {
++              element.write(
++                graph: graph, to: store, tensor: Tensor<FloatType>(from: weight),
++                format: element.format, isDiagonalUp: false, isDiagonalDown: false
++              ) { "__dit__[\($0)]" }
++            }
++            written += 1
++          }
++          for (key, target) in tables {
++            guard let descriptor = states[key] else { throw KandinskySRError.missing([key]) }
++            let table = try safeTensors.with(descriptor) { Tensor<Float>(from: $0).toCPU() }
++            let group =
++              key.hasPrefix(blockPrefix)
++              ? "block \(String(key.dropFirst(blockPrefix.count).prefix { $0 != "." })) tables"
++              : "time_embed_table"
++            track(table, group)
++            store.write(target, tensor: table)
++            written += 1
++          }
++        }
++      }
++    } catch {
++      try? FileManager.default.removeItem(atPath: outputPath)
++      try? FileManager.default.removeItem(atPath: outputPath + "-tensordata")
++      throw error
++    }
++    let unused = states.keys.count - required.count
++    print(
++      "Kandinsky ImageSR 2.0: \(blocks) blocks, width \(modelDim), feed-forward \(ffDim), head \(headDim), \(timesteps) timesteps"
++    )
++    print("Wrote \(outputPath): \(written) tensors (\(unused) tensors of the file not used)")
++    for b in 0..<blocks {
++      print(
++        "absmax block \(b): weights \(absmax["block \(b) weights"] ?? 0), tables \(absmax["block \(b) tables"] ?? 0)"
++      )
++    }
++    print(
++      "absmax outside the blocks: \(absmax["outside the blocks"] ?? 0), time_embed_table: \(absmax["time_embed_table"] ?? 0) (FP16 holds up to 65504)"
++    )
++  }
++
+   private enum Fibo2TextEncoderError: Error {
+     case cannotOpenFile(String)
+     case missingTensor(String)
+diff --git a/Apps/QuantI8x/Quantizer.swift b/Apps/QuantI8x/Quantizer.swift
+index eaa00f2..4b8d29d 100644
+--- a/Apps/QuantI8x/Quantizer.swift
++++ b/Apps/QuantI8x/Quantizer.swift
+@@ -21,7 +21,7 @@ struct Quantizer: ParsableCommand {
+       hidream_o1,
+       qwen_image, wan_v2.2_5b, z_image, ernie_image, flux2, flux2_9b, flux2_4b, flux3_5b, fibo2,
+       cosmos2.5_2b, cosmos2.5_2.9b, ltx2, ltx2.3,
+-      seedvr2_3b, seedvr2_7b, ideogram_4, krea_2, moss_image, ming_image
++      seedvr2_3b, seedvr2_7b, ideogram_4, krea_2, moss_image, ming_image, kandinsky_sr
+       """)
+   var modelVersion: String
+ 
+@@ -35,7 +35,52 @@ struct Quantizer: ParsableCommand {
+       """)
+   var textEncoder = false
+ 
++  /// Kandinsky ImageSR 2.0 has no `ModelVersion` (its graph is only used by the upscaler), so it is its own mode.
++  private func quantizeKandinskySR() {
++    print("Converting \(inputFile), model: kandinsky_sr")
++    let graph = DynamicGraph()
++    graph.openStore(
++      inputFile, flags: .readOnly, externalStore: TensorData.externalStore(filePath: inputFile)
++    ) { store in
++      let keys = store.keys
++      // The graph names its layers by type, so the output projection is told from the attention's
++      // `out_layer` by its index: block b has index b, the final layer has index = the block count.
++      let blocks = keys.filter { $0.hasPrefix("__dit__[t-ff_in-") }.count
++      graph.openStore(outputFile) {
++        for key in keys {
++          guard let tensor = store.read(key, codec: [.q8p, .q8p, .ezm7, .externalData]) else {
++            continue
++          }
++          // Tables (kandinsky_sr.*) and the out layer's modulation are FP32 and stay as they are.
++          if tensor.dataType == .Float32 {
++            $0.write(key, tensor: tensor)
++            continue
++          }
++          let fp16: Tensor<FloatType>
++          if tensor.dataType == .BFloat16 {
++            fp16 = Tensor<FloatType>(from: Tensor<Float>(from: tensor))
++          } else {
++            fp16 = Tensor<FloatType>(from: tensor)
++          }
++          let squeezedDims = fp16.shape.reduce(0) { $1 > 1 ? 1 + $0 : $0 }
++          // The patch embedding and the final output projection stay FP16, as in the other large DiTs.
++          if key.contains("x_embedder") || key.hasPrefix("__dit__[t-out_layer-\(blocks)-") {
++            $0.write(key, tensor: fp16)
++          } else if squeezedDims > 1 {
++            $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++          } else {
++            $0.write(key, tensor: fp16, codec: .ezm7)
++          }
++        }
++      }
++    }
++  }
++
+   mutating func run() throws {
++    if modelVersion == "kandinsky_sr" {
++      quantizeKandinskySR()
++      return
++    }
+     // Convert string to ModelVersion enum
+     guard let version = ModelVersion(rawValue: modelVersion) else {
+       throw ValidationError("Invalid model version: \(modelVersion)")
+diff --git a/Libraries/SwiftDiffusion/BUILD b/Libraries/SwiftDiffusion/BUILD
+index e014d29..ec5b2b8 100644
+--- a/Libraries/SwiftDiffusion/BUILD
++++ b/Libraries/SwiftDiffusion/BUILD
+@@ -97,6 +97,19 @@ swift_test(
+     ],
+ )
+ 
++swift_test(
++    name = "KandinskySRConverterTests",
++    srcs = ["Tests/KandinskySRConverterTests.swift"],
++    tags = [
++        "manual",
++        "requires-gpu",
++    ],
++    deps = [
++        ":SwiftDiffusion",
++        "@s4nnc//nnc",
++    ],
++)
++
+ swift_test(
+     name = "MiniMaxH3Tests",
+     srcs = ["Tests/MiniMaxH3Tests.swift"],
+diff --git a/Libraries/SwiftDiffusion/Tests/KandinskySRConverterTests.swift b/Libraries/SwiftDiffusion/Tests/KandinskySRConverterTests.swift
+new file mode 100644
+index 0000000..5cd2c55
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Tests/KandinskySRConverterTests.swift
+@@ -0,0 +1,272 @@
++import Foundation
++import NNC
++import XCTest
++
++@testable import Diffusion
++
++/// End-to-end tests of `ModelConverter --kandinsky-sr` on the tiny reference (`ref_tiny.safetensors`). They run the
++/// built binary (`swift build --product ModelConverter` first; the tests skip when it is not there).
++final class KandinskySRConverterTests: XCTestCase {
++  private static let tiny = KandinskySRConfiguration(
++    modelDim: 256, ffDim: 1024, blocks: 2, headDim: 64, axes: (16, 24, 24), timesteps: 3)
++
++  private var scratch: URL!
++
++  override func setUpWithError() throws {
++    scratch = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
++      "kandinsky_sr_converter_\(UUID().uuidString)")
++    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
++  }
++
++  override func tearDownWithError() throws {
++    try? FileManager.default.removeItem(at: scratch)
++  }
++
++  // MARK: helpers
++
++  private func referenceURL() throws -> URL {
++    guard let dir = ProcessInfo.processInfo.environment["KANDINSKY_REF_DIR"] else {
++      throw XCTSkip("KANDINSKY_REF_DIR not set")
++    }
++    return URL(fileURLWithPath: dir).appendingPathComponent("ref_tiny.safetensors")
++  }
++
++  private func loadReference() throws -> SafeTensors {
++    let url = try referenceURL()
++    return try XCTUnwrap(SafeTensors(url: url), "cannot open \(url.path)")
++  }
++
++  private func tensor(_ archive: SafeTensors, _ key: String) throws -> Tensor<Float> {
++    let descriptor = try XCTUnwrap(archive.states[key], "missing \(key)")
++    return try archive.with(descriptor) { Tensor<Float>(from: $0).copied() }
++  }
++
++  private func converterURL() throws -> URL {
++    // <repo>/Libraries/SwiftDiffusion/Tests/<this file>
++    var root = URL(fileURLWithPath: #filePath)
++    for _ in 0..<4 { root.deleteLastPathComponent() }
++    let build = root.appendingPathComponent(".build")
++    var candidates = [build.appendingPathComponent("debug/ModelConverter")]
++    if let triples = try? FileManager.default.contentsOfDirectory(atPath: build.path) {
++      for triple in triples {
++        candidates.append(build.appendingPathComponent("\(triple)/debug/ModelConverter"))
++      }
++    }
++    guard
++      let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) })
++    else {
++      throw XCTSkip("ModelConverter is not built: run `swift build --product ModelConverter`")
++    }
++    return found
++  }
++
++  /// Writes a safetensors file of FP32 tensors, `[key: (shape, values)]`.
++  private func writeSafetensors(_ tensors: [(String, [Int], [Float])], to url: URL) throws {
++    var header = [String: Any]()
++    var offset = 0
++    var body = Data()
++    for (key, shape, values) in tensors {
++      let bytes = values.withUnsafeBufferPointer { Data(buffer: $0) }
++      header[key] = [
++        "dtype": "F32", "shape": shape, "data_offsets": [offset, offset + bytes.count],
++      ]
++      offset += bytes.count
++      body.append(bytes)
++    }
++    var json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
++    while json.count % 8 != 0 { json.append(0x20) }
++    var size = UInt64(json.count).littleEndian
++    var file = Data(bytes: &size, count: 8)
++    file.append(json)
++    file.append(body)
++    try file.write(to: url)
++  }
++
++  /// The reference tensors as (key, shape, values), optionally without or with a changed entry.
++  private func referenceTensors(
++    dropping: String? = nil, reshaping: (key: String, shape: [Int])? = nil
++  ) throws -> [(String, [Int], [Float])] {
++    let archive = try loadReference()
++    var result = [(String, [Int], [Float])]()
++    for key in archive.states.keys.sorted() where key != dropping {
++      let t = try tensor(archive, key)
++      let values = (0..<t.shape.reduce(1, *)).map { i -> Float in
++        t.withUnsafeBytes { $0.bindMemory(to: Float.self)[i] }
++      }
++      let shape = key == reshaping?.key ? reshaping!.shape : t.shape.map { $0 }
++      result.append((key, shape, values))
++    }
++    return result
++  }
++
++  private struct Outcome {
++    var status: Int32
++    var output: String
++    var ckpt: URL
++  }
++
++  private func convert(_ input: URL, name: String = "tiny") throws -> Outcome {
++    let process = Process()
++    process.executableURL = try converterURL()
++    let out = scratch.appendingPathComponent("out_\(UUID().uuidString)")
++    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
++    process.arguments = [
++      "--file", input.path, "--name", name, "--output-directory", out.path, "--kandinsky-sr",
++    ]
++    let pipe = Pipe()
++    process.standardOutput = pipe
++    process.standardError = pipe
++    try process.run()
++    let data = pipe.fileHandleForReading.readDataToEndOfFile()
++    process.waitUntilExit()
++    return Outcome(
++      status: process.terminationStatus, output: String(decoding: data, as: UTF8.self),
++      ckpt: out.appendingPathComponent("\(name)_f16.ckpt"))
++  }
++
++  private func convertedReference() throws -> Outcome {
++    let outcome = try convert(try referenceURL())
++    XCTAssertEqual(outcome.status, 0, outcome.output)
++    return outcome
++  }
++
++  // MARK: tests
++
++  func testMappingCoversEveryGraphParameterWithTheDesignedDtypes() throws {
++    let outcome = try convertedReference()
++    let configuration = Self.tiny
++    let graph = DynamicGraph()
++    let (dit, mapper) = KandinskySRDiT(configuration: configuration, height: 16, width: 16)
++    graph.withNoGrad {
++      dit.compile(
++        inputs: graph.variable(Tensor<Float>(.CPU, .NHWC(1, 16, 16, 16))),
++        graph.variable(KandinskySRRotaryTable(axes: configuration.axes, height: 16, width: 16)),
++        graph.variable(Tensor<Float>(.CPU, .WC(1, 512))),
++        graph.variable(Tensor<Float>(.CPU, .WC(configuration.blocks, configuration.modulationWidth))))
++    }
++    let expectedNames = Set(mapper(.diffusers).values.flatMap { Array($0) })
++    XCTAssertFalse(expectedNames.isEmpty)
++    var seen = Set<String>()
++    var tables = Set<String>()
++    graph.openStore(outcome.ckpt.path, flags: .readOnly) { store in
++      for key in store.keys {
++        guard let tensor = store.read(key, codec: [.ezm7, .externalData]) else {
++          XCTFail("unreadable \(key)")
++          continue
++        }
++        if key.hasPrefix("kandinsky_sr.") {
++          tables.insert(key)
++          XCTAssertEqual(tensor.dataType, .Float32, key)
++          let shape = tensor.shape.map { $0 }
++          switch key {
++          case "kandinsky_sr.time_embed_table": XCTAssertEqual(shape, [3, 512], key)
++          case "kandinsky_sr.visual_modulation_table.0", "kandinsky_sr.visual_modulation_table.1":
++            XCTAssertEqual(shape, [3, 256 * 6], key)
++          case "kandinsky_sr.xattn_bias_table.0", "kandinsky_sr.xattn_bias_table.1":
++            XCTAssertEqual(shape, [3, 256], key)
++          default: XCTFail("unexpected table \(key)")
++          }
++        } else {
++          XCTAssertTrue(key.hasPrefix("__dit__["), "unexpected tensor \(key)")
++          seen.insert(String(key.dropFirst("__dit__[".count).dropLast()))
++          // Out layer modulation stays FP32, every other weight is FP16.
++          if key.contains("out_modulation") {
++            XCTAssertEqual(tensor.dataType, .Float32, key)
++          } else {
++            XCTAssertEqual(tensor.dataType, .Float16, key)
++          }
++        }
++      }
++    }
++    XCTAssertEqual(seen, expectedNames, "the written weights are exactly the graph's parameters")
++    XCTAssertEqual(
++      tables,
++      [
++        "kandinsky_sr.time_embed_table",
++        "kandinsky_sr.visual_modulation_table.0", "kandinsky_sr.visual_modulation_table.1",
++        "kandinsky_sr.xattn_bias_table.0", "kandinsky_sr.xattn_bias_table.1",
++      ])
++    _ = dit
++    XCTAssertTrue(outcome.output.contains("absmax block 1"), outcome.output)
++  }
++
++  func testConvertedFP16FileReproducesTheReference() throws {
++    let outcome = try convertedReference()
++    let archive = try loadReference()
++    let configuration = Self.tiny
++    let graph = DynamicGraph()
++    let latent = try tensor(archive, "input_latent").reshaped(.NHWC(1, 16, 16, 16))
++    let rotary = KandinskySRRotaryTable(axes: configuration.axes, height: 16, width: 16)
++    var modulationTables = [Tensor<Float>]()
++    var biasTables = [Tensor<Float>]()
++    var timeTable: Tensor<Float>!
++    graph.openStore(outcome.ckpt.path, flags: .readOnly) { store in
++      for b in 0..<configuration.blocks {
++        modulationTables.append(
++          Tensor<Float>(
++            from: store.read("kandinsky_sr.visual_modulation_table.\(b)", codec: [.ezm7, .externalData])!))
++        biasTables.append(
++          Tensor<Float>(
++            from: store.read("kandinsky_sr.xattn_bias_table.\(b)", codec: [.ezm7, .externalData])!))
++      }
++      timeTable = Tensor<Float>(
++        from: store.read("kandinsky_sr.time_embed_table", codec: [.ezm7, .externalData])!)
++    }
++    try graph.withNoGrad {
++      let (dit, _) = KandinskySRDiT(configuration: configuration, height: 16, width: 16)
++      func inputs(index: Int) -> [DynamicGraph.AnyTensor] {
++        var timeEmbed = Tensor<Float>(.CPU, .WC(1, 512))
++        for j in 0..<512 { timeEmbed[0, j] = timeTable[index, j] }
++        let modulation = KandinskySRModulationRows(
++          visualModulationTables: modulationTables, xattnBiasTables: biasTables, index: index)
++        return [
++          graph.variable(Tensor<Float16>(from: latent).toGPU(0)),
++          graph.variable(Tensor<Float16>(from: rotary).toGPU(0)),
++          graph.variable(timeEmbed.toGPU(0)), graph.variable(modulation.toGPU(0)),
++        ]
++      }
++      dit.compile(inputs: inputs(index: 0))
++      graph.openStore(outcome.ckpt.path, flags: .readOnly) { store in
++        try! store.read("dit", model: dit, strict: true)
++      }
++      for index in 0..<3 {
++        let tensors = inputs(index: index)
++        let output = Tensor<Float>(
++          from: dit(inputs: tensors[0], Array(tensors[1...]))[0].as(of: Float16.self).rawValue.toCPU())
++        let expected = try tensor(archive, "t\(index)_output")
++        var worst: Float = 0
++        for i in 0..<expected.shape.reduce(1, *) {
++          let d = abs(
++            output.withUnsafeBytes { $0.bindMemory(to: Float.self)[i] }
++              - expected.withUnsafeBytes { $0.bindMemory(to: Float.self)[i] })
++          worst = d.isNaN ? .infinity : max(worst, d)
++        }
++        print("KANDINSKY_SR converted FP16 t\(index) output maxabs \(worst)")
++        XCTAssertLessThan(worst, 2e-2, "t\(index)")
++      }
++    }
++  }
++
++  func testAMissingTensorIsNamedAndLeavesNoOutput() throws {
++    let missing = "visual_transformer_blocks.1.feed_forward.out_layer.weight"
++    let input = scratch.appendingPathComponent("missing.safetensors")
++    try writeSafetensors(try referenceTensors(dropping: missing), to: input)
++    let outcome = try convert(input)
++    XCTAssertNotEqual(outcome.status, 0)
++    XCTAssertTrue(outcome.output.contains(missing), outcome.output)
++    XCTAssertFalse(FileManager.default.fileExists(atPath: outcome.ckpt.path))
++    XCTAssertFalse(FileManager.default.fileExists(atPath: outcome.ckpt.path + "-tensordata"))
++  }
++
++  func testAWrongShapeIsNamedAndLeavesNoOutput() throws {
++    let wrong = "visual_transformer_blocks.0.self_attention.to_key.weight"
++    let input = scratch.appendingPathComponent("wrong.safetensors")
++    // The same 256 * 256 values, laid out as [128, 512].
++    try writeSafetensors(try referenceTensors(reshaping: (wrong, [128, 512])), to: input)
++    let outcome = try convert(input)
++    XCTAssertNotEqual(outcome.status, 0)
++    XCTAssertTrue(outcome.output.contains(wrong), outcome.output)
++    XCTAssertFalse(FileManager.default.fileExists(atPath: outcome.ckpt.path))
++    XCTAssertFalse(FileManager.default.fileExists(atPath: outcome.ckpt.path + "-tensordata"))
++  }
++}
+diff --git a/Package.swift b/Package.swift
+index 2046b10..3996503 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -665,7 +665,10 @@ let package = Package(
+         .product(name: "NNC", package: "s4nnc"),
+       ],
+       path: "Libraries/SwiftDiffusion/Tests",
+-      sources: ["KandinskySRSupportTests.swift", "KandinskySRDiTTests.swift"]
++      sources: [
++        "KandinskySRSupportTests.swift", "KandinskySRDiTTests.swift",
++        "KandinskySRConverterTests.swift",
++      ]
+     ),
+   ]
+ )
+-- 
+2.54.0 (Apple Git-157)
+

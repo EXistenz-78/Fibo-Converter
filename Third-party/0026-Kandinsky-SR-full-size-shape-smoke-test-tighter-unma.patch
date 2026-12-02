@@ -1,0 +1,62 @@
+From c986ec6a073d82aabb2e40d5c3084092930d0100 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Wed, 2 Dec 2026 14:51:14 +0100
+Subject: [PATCH 26/26] Kandinsky SR: full-size shape smoke test, tighter
+ unmapped filter
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Tests/KandinskySRDiTTests.swift           | 30 ++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift b/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift
+index 7efdd88..4b2f490 100644
+--- a/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift
++++ b/Libraries/SwiftDiffusion/Tests/KandinskySRDiTTests.swift
+@@ -125,7 +125,9 @@ final class KandinskySRDiTTests: XCTestCase {
+         try! store.read("dit", model: dit, strict: true)
+       }
+       let unmapped = archive.states.keys.filter {
+-        !consumed.contains($0) && !$0.hasPrefix("t") && !$0.hasPrefix("official_")
++        // Reference-only entries: per-timestep outputs `t<index>_...`, `official_*`, the three table kinds, inputs.
++        let isTimestepEntry = $0.hasPrefix("t") && $0.dropFirst().first?.isNumber == true
++        return !consumed.contains($0) && !isTimestepEntry && !$0.hasPrefix("official_")
+           && !$0.hasSuffix("_table") && !["input_latent", "emb", "rope"].contains($0)
+       }
+       XCTAssertEqual(unmapped.sorted(), [], "parameters without mapping", file: file, line: line)
+@@ -152,6 +154,32 @@ final class KandinskySRDiTTests: XCTestCase {
+     }
+   }
+ 
++  /// The real widths (model 2560, feed-forward 10240, head 128, rotary axes 32/48/48) with 2 blocks and the real
++  /// 128x128 latent: the graph compiles and keeps its shapes, in FP16 (no reference values at this size).
++  func testFullWidthGraphCompilesWithTheRealShapes() {
++    let configuration = KandinskySRConfiguration(
++      modelDim: 2560, ffDim: 10240, blocks: 2, headDim: 128, axes: (32, 48, 48), timesteps: 26)
++    XCTAssertEqual(configuration.modulationWidth, 7 * 2560)
++    let graph = DynamicGraph()
++    graph.withNoGrad {
++      let (dit, _) = KandinskySRDiT(configuration: configuration, height: 128, width: 128)
++      let rotary = KandinskySRRotaryTable(axes: configuration.axes, height: 128, width: 128)
++      XCTAssertEqual(rotary.shape.map { $0 }, [1, 64 * 64, 1, 128])
++      var latent = Tensor<Float16>(.CPU, .NHWC(1, 128, 128, 16))
++      for i in 0..<16 { latent[0, 3, 5, i] = Float16(i) / 16 }
++      let inputs: [DynamicGraph.AnyTensor] = [
++        graph.variable(latent.toGPU(0)), graph.variable(Tensor<Float16>(from: rotary).toGPU(0)),
++        graph.variable(Tensor<Float>(.CPU, .WC(1, 512)).toGPU(0)),
++        graph.variable(Tensor<Float>(.CPU, .WC(2, 7 * 2560)).toGPU(0)),
++      ]
++      dit.compile(inputs: inputs)
++      let outputs = dit(inputs: inputs[0], Array(inputs[1...]))
++      XCTAssertEqual(outputs.count, 1)
++      let output = outputs[0].as(of: Float16.self).rawValue.toCPU()
++      XCTAssertEqual(output.shape.map { $0 }, [1, 128, 128, 16])
++    }
++  }
++
+   func testTinyDiTMatchesReference() throws {
+     try run(fp16: false)
+   }
+-- 
+2.54.0 (Apple Git-157)
+
