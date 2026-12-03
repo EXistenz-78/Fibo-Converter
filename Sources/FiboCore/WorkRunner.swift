@@ -99,23 +99,12 @@ public final class WorkRunner: @unchecked Sendable {
     let process = Process()
     process.executableURL = executable
     process.arguments = arguments
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    process.standardError = pipe
     let output = OutputBuffer()
-    pipe.fileHandleForReading.readabilityHandler = { handle in
-      let data = handle.availableData
-      guard !data.isEmpty else { return }
-      let text = String(decoding: data, as: UTF8.self)
+    if !register(process) { throw CancellationError() }
+    let status = try await process.runReadingOutput { text in
       output.append(text)
       for line in text.split(whereSeparator: \.isNewline) { emit(.log(String(line))) }
     }
-    if !register(process) { throw CancellationError() }
-    let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-      process.terminationHandler = { finished in continuation.resume(returning: finished.terminationStatus) }
-      do { try process.run() } catch { continuation.resume(throwing: error) }
-    }
-    pipe.fileHandleForReading.readabilityHandler = nil
     if unregister() { throw CancellationError() }
     guard status == 0 else {
       throw FiboError.message(

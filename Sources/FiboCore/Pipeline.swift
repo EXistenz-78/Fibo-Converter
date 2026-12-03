@@ -213,25 +213,15 @@ public final class Pipeline: @unchecked Sendable {
     let process = Process()
     process.executableURL = executable
     process.arguments = arguments
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    process.standardError = pipe
     let tail = TailBuffer()
-    pipe.fileHandleForReading.readabilityHandler = { handle in
-      let data = handle.availableData
-      guard !data.isEmpty else { return }
-      for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+    if !register(process) { throw CancellationError() }
+    let status = try await process.runReadingOutput { chunk in
+      for line in chunk.split(whereSeparator: \.isNewline) {
         let text = String(line)
         emit(.log(text))
         tail.append(text)
       }
     }
-    if !register(process) { throw CancellationError() }
-    let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-      process.terminationHandler = { finished in continuation.resume(returning: finished.terminationStatus) }
-      do { try process.run() } catch { continuation.resume(throwing: error) }
-    }
-    pipe.fileHandleForReading.readabilityHandler = nil
     if unregister() { throw CancellationError() }
     guard status == 0 else {
       let detail = tail.text
