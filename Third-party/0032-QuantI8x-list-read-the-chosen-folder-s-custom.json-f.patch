@@ -1,0 +1,26 @@
+From a5e388de9792dda14e571ff2b558ba5914ff249f Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 3 Dec 2026 12:11:36 +0100
+Subject: [PATCH] QuantI8x --list: read the chosen folder's custom.json first
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/QuantI8x/Quantizer.swift | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Apps/QuantI8x/Quantizer.swift b/Apps/QuantI8x/Quantizer.swift
+index 1e86adc..5c48b98 100644
+--- a/Apps/QuantI8x/Quantizer.swift
++++ b/Apps/QuantI8x/Quantizer.swift
+@@ -70,6 +70,8 @@ struct Quantizer: ParsableCommand {
+   private func listModels(_ directory: String) throws {
+     let url = URL(fileURLWithPath: directory)
+     ModelZoo.externalUrls = [url]
++    // The chosen folder's custom.json, not one a ~/Documents/Models may hold.
++    ModelZoo.isExternalUrlsPreferred = true
+     let encoder = JSONEncoder()
+     encoder.keyEncodingStrategy = .convertToSnakeCase
+     let lossy: [(DynamicGraph.Store.Codec, String)] = [
+-- 
+2.54.0 (Apple Git-157)
+

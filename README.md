@@ -46,7 +46,7 @@ registers them in the models folder's `custom.json`:
 
 - **Quantize**: lists the diffusion models of the models folder (custom.json and the engine's catalogue), reads from
   each file whether it is already quantized, and quantizes the unquantized ones to i8x, q8p or q6p as a new file with its
-  own custom.json entry; the original is not changed. Needs patch `0031`. Only i8x for Fibo 2.0, Ming-Image, MOSS Image and
+  own custom.json entry; the original is not changed. Needs patches `0031`-`0032`. Only i8x for Fibo 2.0, Ming-Image, MOSS Image and
   Kandinsky ImageSR has been tried; the other combinations are marked experimental.
 
 The Any-safetensors and MiniMax H3 tabs are new in 1.1 and have only been tested with stand-in tools, not on real weights.
