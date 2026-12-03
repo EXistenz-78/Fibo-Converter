@@ -23,7 +23,7 @@ public struct QuantRow: Identifiable, Sendable {
 
 public enum Quantization {
   public static func isVerified(version: String, format: QuantFormat) -> Bool {
-    format == .i8x && ["fibo2", "ming_image", "kandinsky_sr"].contains(version)
+    format == .i8x && ["fibo2", "ming_image", "kandinsky_sr", "moss_image"].contains(version)
   }
 
   public static func outputName(for file: String, format: QuantFormat) -> String {

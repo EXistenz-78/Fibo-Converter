@@ -30,7 +30,7 @@ final class QuantizationTests: XCTestCase {
   }
 
   func testOnlyTriedPairsAreVerified() {
-    for version in ["fibo2", "ming_image", "kandinsky_sr"] {
+    for version in ["fibo2", "ming_image", "kandinsky_sr", "moss_image"] {
       XCTAssertTrue(Quantization.isVerified(version: version, format: .i8x))
     }
     XCTAssertFalse(Quantization.isVerified(version: "fibo2", format: .q6p))
