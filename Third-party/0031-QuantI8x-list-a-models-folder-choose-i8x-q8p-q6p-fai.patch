@@ -1,0 +1,479 @@
+From 57ead0636f21ec6c8bb52b0ff59dead8e0d777e1 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 3 Dec 2026 10:44:51 +0100
+Subject: [PATCH] QuantI8x: list a models folder, choose i8x/q8p/q6p, fail on
+ unreadable tensors
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/QuantI8x/Quantizer.swift | 203 ++++++++++++++++++++++++++--------
+ Package.swift                 |   1 +
+ 2 files changed, 156 insertions(+), 48 deletions(-)
+
+diff --git a/Apps/QuantI8x/Quantizer.swift b/Apps/QuantI8x/Quantizer.swift
+index dd2c9de..1e86adc 100644
+--- a/Apps/QuantI8x/Quantizer.swift
++++ b/Apps/QuantI8x/Quantizer.swift
+@@ -2,6 +2,7 @@
+ import ArgumentParser
+ import Diffusion
+ import Foundation
++import ModelZoo
+ import NNC
+ 
+ @main
+@@ -9,7 +10,7 @@ struct Quantizer: ParsableCommand {
+   @Option(
+     name: .shortAndLong,
+     help: "The input file to be converted.")
+-  var inputFile: String
++  var inputFile: String?
+ 
+   @Option(
+     name: .shortAndLong,
+@@ -23,10 +24,10 @@ struct Quantizer: ParsableCommand {
+       cosmos2.5_2b, cosmos2.5_2.9b, ltx2, ltx2.3,
+       seedvr2_3b, seedvr2_7b, ideogram_4, krea_2, moss_image, ming_image, kandinsky_sr
+       """)
+-  var modelVersion: String
++  var modelVersion: String?
+ 
+   @Option(name: .shortAndLong, help: "The output file after conversion")
+-  var outputFile: String
++  var outputFile: String?
+ 
+   @Flag(
+     help: """
+@@ -35,22 +36,100 @@ struct Quantizer: ParsableCommand {
+       """)
+   var textEncoder = false
+ 
++  @Option(help: "List the models of this folder as JSON (with the codecs each file uses), then exit.")
++  var list: String?
++
++  @Option(help: "i8x, q8p or q6p for every compressed matrix. Without it, each family keeps its own rule.")
++  var format: String?
++
++  /// The codec for a matrix the family rule compresses with `rule`, once `--format` is applied. q6p
++  /// keeps AdaLN and convolutions at q8p; H3 Image's AdaLN stays q8p under i8x, as Draw Things stores it.
++  private func quantCodec(
++    _ rule: DynamicGraph.Store.Codec, _ key: String, _ shape: TensorShape, _ version: ModelVersion?
++  ) -> DynamicGraph.Store.Codec {
++    guard let format = format else { return [rule, .ezm7] }
++    let isAdaLN = key.contains("ada_ln") || key.contains("adaln")
++    switch format {
++    case "i8x":
++      return [version == .minimaxH3Image && isAdaLN ? .q8p : .i8x, .ezm7]
++    case "q8p":
++      return [.q8p, .ezm7]
++    default:
++      return [isAdaLN || shape.count == 4 ? .q8p : .q6p, .ezm7]
++    }
++  }
++
++  private static func formats(for version: ModelVersion) -> [String] {
++    switch version {
++    case .ltx2, .ltx2_3, .longcatVideoAvatar1_5, .minimaxH3: return []
++    case .kandinskySR: return ["i8x"]
++    default: return ["i8x", "q8p", "q6p"]
++    }
++  }
++
++  private func listModels(_ directory: String) throws {
++    let url = URL(fileURLWithPath: directory)
++    ModelZoo.externalUrls = [url]
++    let encoder = JSONEncoder()
++    encoder.keyEncodingStrategy = .convertToSnakeCase
++    let lossy: [(DynamicGraph.Store.Codec, String)] = [
++      (.q4p, "q4p"), (.q5p, "q5p"), (.q6p, "q6p"), (.q7p, "q7p"), (.q8p, "q8p"), (.i8x, "i8x"),
++    ]
++    var models = [[String: Any]]()
++    let graph = DynamicGraph()
++    for file in try FileManager.default.contentsOfDirectory(atPath: directory).sorted()
++    where file.hasSuffix(".ckpt") {
++      guard let specification = ModelZoo.specificationForModel(file) else { continue }
++      var found = Set<String>()
++      var count = 0
++      graph.openStore(url.appendingPathComponent(file).path, flags: .readOnly) { store in
++        for key in store.keys {
++          guard let codec = store.codec(for: key) else { continue }
++          count += 1
++          for (value, name) in lossy where codec.contains(value) { found.insert(name) }
++        }
++      }
++      var model: [String: Any] = [
++        "file": file, "name": specification.name, "version": specification.version.rawValue,
++        "codecs": found.sorted(),
++        "formats": count > 0 ? Self.formats(for: specification.version) : [],
++        "specification": try JSONSerialization.jsonObject(with: encoder.encode(specification)),
++      ]
++      if count == 0 { model["error"] = "The file could not be read." }
++      models.append(model)
++    }
++    let data = try JSONSerialization.data(withJSONObject: models, options: [.sortedKeys])
++    FileHandle.standardOutput.write(data)
++  }
++
++  private func verifyCount(_ graph: DynamicGraph, _ expected: Int, _ output: String) throws {
++    var written = 0
++    graph.openStore(output, flags: .readOnly) { written = $0.keys.count }
++    guard written == expected, expected > 0 else {
++      throw ValidationError("Wrote \(written) of \(expected) tensors to \(output).")
++    }
++  }
++
+   /// Kandinsky ImageSR 2.0 (`ModelVersion.kandinskySR`) keeps FP32 tables outside the graph's weights, so it is its
+   /// own mode.
+-  private func quantizeKandinskySR() {
++  private func quantizeKandinskySR(_ inputFile: String, _ outputFile: String) throws {
+     print("Converting \(inputFile), model: kandinsky_sr")
+     let graph = DynamicGraph()
++    var expected = 0
++    var unreadable: String?
+     graph.openStore(
+       inputFile, flags: .readOnly, externalStore: TensorData.externalStore(filePath: inputFile)
+     ) { store in
+       let keys = store.keys
++      expected = keys.count
+       // The graph names its layers by type, so the output projection is told from the attention's
+       // `out_layer` by its index: block b has index b, the final layer has index = the block count.
+       let blocks = keys.filter { $0.hasPrefix("__dit__[t-ff_in-") }.count
+       graph.openStore(outputFile) {
+         for key in keys {
+           guard let tensor = store.read(key, codec: [.q8p, .q8p, .ezm7, .externalData]) else {
+-            continue
++            unreadable = key
++            break
+           }
+           // Tables (kandinsky_sr.*) and the out layer's modulation are FP32 and stay as they are.
+           if tensor.dataType == .Float32 {
+@@ -75,11 +154,34 @@ struct Quantizer: ParsableCommand {
+         }
+       }
+     }
++    try check(graph, unreadable, expected, outputFile)
++  }
++
++  private func check(
++    _ graph: DynamicGraph, _ unreadable: String?, _ expected: Int, _ output: String
++  ) throws {
++    if let key = unreadable { throw ValidationError("Could not read the tensor \(key).") }
++    try verifyCount(graph, expected, output)
+   }
+ 
+   mutating func run() throws {
++    if let list = list {
++      try listModels(list)
++      return
++    }
++    guard let inputFile = inputFile, let modelVersion = modelVersion, let outputFile = outputFile
++    else { throw ValidationError("--input-file, --model-version and --output-file are required.") }
++    if let format = format {
++      guard ["i8x", "q8p", "q6p"].contains(format) else {
++        throw ValidationError("Unknown format: \(format)")
++      }
++      guard !textEncoder else { throw ValidationError("--format does not apply to --text-encoder.") }
++    }
+     if modelVersion == "kandinsky_sr" {
+-      quantizeKandinskySR()
++      guard format == nil || format == "i8x" else {
++        throw ValidationError("Kandinsky ImageSR supports i8x only.")
++      }
++      try quantizeKandinskySR(inputFile, outputFile)
+       return
+     }
+     // Convert string to ModelVersion enum
+@@ -90,15 +192,19 @@ struct Quantizer: ParsableCommand {
+     print("Converting \(inputFile), model version: \(version)")
+ 
+     let graph = DynamicGraph()
++    var expected = 0
++    var unreadable: String?
+     graph.openStore(
+       inputFile, flags: .readOnly, externalStore: TensorData.externalStore(filePath: inputFile)
+     ) { store in
+       let keys = store.keys
++      expected = keys.count
+ 
+       graph.openStore(outputFile) {
+         for key in keys {
+           guard let tensor = store.read(key, codec: [.q8p, .q8p, .ezm7, .externalData]) else {
+-            continue
++            unreadable = key
++            break
+           }
+ 
+           // First convert the tensor to FP16, and then to q8p. BFloat16 goes through Float: a
+@@ -125,7 +231,7 @@ struct Quantizer: ParsableCommand {
+             {
+               $0.write(key, tensor: fp16)
+             } else if squeezedDims > 1 {
+-              $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++              $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+             } else {
+               $0.write(key, tensor: fp16, codec: .ezm7)
+             }
+@@ -138,9 +244,9 @@ struct Quantizer: ParsableCommand {
+               continue
+             }
+             if shape.count == 2 && squeezedDims > 1 {
+-              $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++              $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+             } else if shape.count == 4 && squeezedDims > 1 {
+-              $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++              $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+             } else {
+               $0.write(key, tensor: fp16, codec: .ezm7)
+             }
+@@ -149,9 +255,9 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16)
+             } else {
+               if shape.count == 2 && squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+               } else if shape.count == 4 && squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+@@ -161,7 +267,7 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16)
+             } else {
+               if squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+@@ -173,7 +279,7 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16, codec: [.ezm7])
+             } else {
+               if squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+@@ -188,9 +294,9 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") || key.contains("-linear-") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+-                  $0.write(key, tensor: fp16, codec: [.q5p, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.q5p, key, shape, version))
+                 }
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+@@ -202,12 +308,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -222,12 +328,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.q5p, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.q5p, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -240,12 +346,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -258,12 +364,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -276,14 +382,14 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else if shape.count == 3 {  // MoE.
+-                    $0.write(key, tensor: fp16, codec: [.q5p, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.q5p, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -299,12 +405,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -319,9 +425,9 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if shape.count == 4 {  // Convolution.
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+-                  $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+                 }
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+@@ -335,12 +441,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.q6p, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.q6p, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -358,7 +464,7 @@ struct Quantizer: ParsableCommand {
+               // MING_FP16_ONLY keeps the matrices in FP16 (lossless compression), to tell
+               // quantization error from FP16 arithmetic error.
+               let lossless = ProcessInfo.processInfo.environment["MING_FP16_ONLY"] != nil
+-              $0.write(key, tensor: fp16, codec: lossless ? [.ezm7] : [.i8x, .ezm7])
++              $0.write(key, tensor: fp16, codec: lossless ? [.ezm7] : quantCodec(.i8x, key, shape, version))
+             } else {
+               $0.write(key, tensor: fp16, codec: .ezm7)
+             }
+@@ -372,7 +478,7 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16)
+             } else {
+               if squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+@@ -391,7 +497,7 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16)
+             } else if squeezedDims > 1 {
+               $0.write(
+-                key, tensor: fp16, codec: key.contains("adaln") ? [.q8p, .ezm7] : [.i8x, .ezm7])
++                key, tensor: fp16, codec: quantCodec(key.contains("adaln") ? .q8p : .i8x, key, shape, version))
+             } else {
+               $0.write(key, tensor: fp16, codec: .ezm7)
+             }
+@@ -403,7 +509,7 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16)
+             } else {
+               if squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+@@ -416,7 +522,7 @@ struct Quantizer: ParsableCommand {
+               $0.write(key, tensor: fp16)
+             } else {
+               if squeezedDims > 1 {
+-                $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+               } else {
+                 $0.write(key, tensor: fp16, codec: .ezm7)
+               }
+@@ -427,12 +533,12 @@ struct Quantizer: ParsableCommand {
+             } else {
+               if squeezedDims > 1 {
+                 if key.contains("ada_ln") {
+-                  $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                  $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                 } else {
+                   if shape.count == 4 {  // Convolution.
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   } else {
+-                    $0.write(key, tensor: fp16, codec: [.i8x, .ezm7])
++                    $0.write(key, tensor: fp16, codec: quantCodec(.i8x, key, shape, version))
+                   }
+                 }
+               } else {
+@@ -443,5 +549,6 @@ struct Quantizer: ParsableCommand {
+         }
+       }
+     }
++    try check(graph, unreadable, expected, outputFile)
+   }
+ }
+diff --git a/Package.swift b/Package.swift
+index 7fca0bc..a337f0a 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -534,6 +534,7 @@ let package = Package(
+       name: "QuantI8x",
+       dependencies: [
+         "Diffusion",
++        "ModelZoo",
+         .product(name: "ArgumentParser", package: "swift-argument-parser"),
+         .product(name: "NNC", package: "s4nnc"),
+       ],
+-- 
+2.54.0 (Apple Git-157)
+
