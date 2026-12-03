@@ -77,3 +77,122 @@ final class QuantizationTests: XCTestCase {
       try Quantization.rows(listing: listing([]), customJSON: Data("{".utf8), folder: folder))
   }
 }
+
+final class QuantizationStepsTests: XCTestCase {
+  private var root: URL!
+  private var helpers: URL!
+  private var models: URL!
+  private let manager = FileManager.default
+
+  override func setUpWithError() throws {
+    root = manager.temporaryDirectory.appendingPathComponent("qsteps-\(UUID().uuidString)")
+    helpers = root.appendingPathComponent("helpers")
+    models = root.appendingPathComponent("models")
+    for url in [helpers!, models!] { try manager.createDirectory(at: url, withIntermediateDirectories: true) }
+    try Data("original".utf8).write(to: models.appendingPathComponent("m_f16.ckpt"))
+    try quantizer("echo \"$args\" > \"$o\"")
+  }
+  override func tearDownWithError() throws { try? manager.removeItem(at: root) }
+
+  /// A stand-in tool that accepts only the real options.
+  private func quantizer(_ body: String) throws {
+    let url = helpers.appendingPathComponent("QuantI8x")
+    let parse = """
+      #!/bin/bash
+      args="$*"
+      while [ $# -gt 0 ]; do case "$1" in -i) i="$2"; shift 2;; -m) m="$2"; shift 2;; -o) o="$2"; shift 2;; --format) f="$2"; shift 2;; *) exit 4;; esac; done
+      [ -e "$i" ] || exit 5
+
+      """
+    try (parse + body).write(to: url, atomically: true, encoding: .utf8)
+    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+  }
+  private func job(overwrite: Bool = false, freeBytes: Int64? = nil) throws -> QuantizeJob {
+    let entry: [String: Any] = [
+      "file": "m_f16.ckpt", "name": "M", "version": "z_image", "autoencoder": "vae.ckpt",
+    ]
+    let row = QuantRow(
+      file: "m_f16.ckpt", name: "M", version: "z_image", bytes: 8, status: .unquantized,
+      formats: QuantFormat.allCases, specification: try JSONSerialization.data(withJSONObject: entry))
+    return QuantizeJob(
+      row: row, format: .q6p, models: models, work: models.appendingPathComponent("_w"),
+      helpers: helpers, overwrite: overwrite, freeBytes: freeBytes)
+  }
+  private func run(_ job: QuantizeJob, _ runner: WorkRunner = WorkRunner()) async throws {
+    try await runner.run(Quantization.steps(job), work: job.work) { _ in }
+  }
+  private func text(_ name: String) -> String? {
+    try? String(contentsOf: models.appendingPathComponent(name), encoding: .utf8)
+  }
+  private func exists(_ name: String) -> Bool {
+    manager.fileExists(atPath: models.appendingPathComponent(name).path)
+  }
+  private func assertFails(_ job: QuantizeJob, line: UInt = #line) async {
+    do {
+      try await run(job)
+      XCTFail("expected a failure", line: line)
+    } catch {}
+  }
+
+  func testEntryCopiesSpecificationWithNewFileAndName() throws {
+    let entry = try Quantization.customJSONEntry(for: job())
+    XCTAssertEqual(entry["file"] as? String, "m_q6p.ckpt")
+    XCTAssertEqual(entry["name"] as? String, "M (q6p)")
+    XCTAssertEqual(entry["version"] as? String, "z_image")
+    XCTAssertEqual(entry["autoencoder"] as? String, "vae.ckpt")
+  }
+
+  func testRunsQuantizerOnPartialThenRenamesAndRegisters() async throws {
+    try await run(job())
+    let arguments = try XCTUnwrap(text("m_q6p.ckpt"))
+    XCTAssertTrue(arguments.contains("m_f16.ckpt -m z_image -o "))
+    XCTAssertTrue(arguments.contains("m_q6p.ckpt.partial --format q6p"))
+    XCTAssertFalse(exists("m_q6p.ckpt.partial"))
+    XCTAssertEqual(text("m_f16.ckpt"), "original")
+    XCTAssertTrue(try XCTUnwrap(text("custom.json")).contains("m_q6p.ckpt"))
+  }
+
+  func testFailureRemovesPartialAndLeavesCustomJSON() async throws {
+    try Data("[]".utf8).write(to: models.appendingPathComponent("custom.json"))
+    try quantizer("echo half > \"$o\"; exit 6")
+    await assertFails(try job())
+    XCTAssertFalse(exists("m_q6p.ckpt.partial"))
+    XCTAssertFalse(exists("m_q6p.ckpt"))
+    XCTAssertEqual(text("custom.json"), "[]")
+  }
+
+  func testCancellationRemovesPartial() async throws {
+    try quantizer("echo half > \"$o\"; exec sleep 30")
+    let runner = WorkRunner()
+    let job = try job()
+    let task = Task { try await self.run(job, runner) }
+    while !exists("m_q6p.ckpt.partial") { try await Task.sleep(nanoseconds: 20_000_000) }
+    runner.cancel()
+    do {
+      try await task.value
+      XCTFail("expected cancellation")
+    } catch {}
+    XCTAssertFalse(exists("m_q6p.ckpt.partial"))
+    XCTAssertFalse(exists("custom.json"))
+  }
+
+  func testExistingOutputNeedsOverwrite() async throws {
+    try Data("old".utf8).write(to: models.appendingPathComponent("m_q6p.ckpt"))
+    await assertFails(try job())
+    XCTAssertEqual(text("m_q6p.ckpt"), "old")
+    try await run(job(overwrite: true))
+    XCTAssertNotEqual(text("m_q6p.ckpt"), "old")
+  }
+
+  func testInsufficientSpaceThrows() async throws {
+    await assertFails(try job(freeBytes: 7))
+    XCTAssertFalse(exists("m_q6p.ckpt"))
+  }
+
+  func testSecondRunQuantizesAgain() async throws {
+    try await run(job())
+    try manager.removeItem(at: models.appendingPathComponent("m_q6p.ckpt"))
+    try await run(job())
+    XCTAssertTrue(exists("m_q6p.ckpt"))
+  }
+}

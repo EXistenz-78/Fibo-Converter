@@ -100,3 +100,76 @@ public enum Quantization {
     }
   }
 }
+
+public struct QuantizeJob: Sendable {
+  public var row: QuantRow
+  public var format: QuantFormat
+  public var models: URL
+  public var work: URL
+  public var helpers: URL
+  public var overwrite: Bool
+  /// Free bytes on the models volume; nil asks the volume.
+  public var freeBytes: Int64?
+
+  public init(
+    row: QuantRow, format: QuantFormat, models: URL, work: URL, helpers: URL, overwrite: Bool = false,
+    freeBytes: Int64? = nil
+  ) {
+    self.row = row
+    self.format = format
+    self.models = models
+    self.work = work
+    self.helpers = helpers
+    self.overwrite = overwrite
+    self.freeBytes = freeBytes
+  }
+
+  public var outputName: String { Quantization.outputName(for: row.file, format: format) }
+  public var output: URL { models.appendingPathComponent(outputName) }
+}
+
+extension Quantization {
+  public static func customJSONEntry(for job: QuantizeJob) throws -> [String: Any] {
+    guard var entry = try JSONSerialization.jsonObject(with: job.row.specification) as? [String: Any]
+    else { throw FiboError.message("The model specification is missing.") }
+    entry["file"] = job.outputName
+    entry["name"] = "\(job.row.name) (\(job.format.rawValue))"
+    return entry
+  }
+
+  /// Both steps always run: a quantization is never resumed from an earlier one.
+  public static func steps(_ job: QuantizeJob) -> [WorkStep] {
+    let partial = job.models.appendingPathComponent(job.outputName + ".partial")
+    return [
+      WorkStep("quantize", "Quantize to \(job.format.rawValue)", alwaysRun: true) { context in
+        let manager = FileManager.default
+        if !job.overwrite && manager.fileExists(atPath: job.output.path) {
+          throw FiboError.message("\(job.outputName) already exists.")
+        }
+        let free =
+          job.freeBytes
+          ?? (try? job.models.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
+          .volumeAvailableCapacity.map(Int64.init)
+        if let free, free < job.row.bytes {
+          throw FiboError.message("Not enough free space in the models folder.")
+        }
+        try Pipeline.removeModelFile(partial)
+        defer { try? Pipeline.removeModelFile(partial) }
+        try await context.exec(
+          job.helpers.appendingPathComponent("QuantI8x"),
+          [
+            "-i", job.models.appendingPathComponent(job.row.file).path, "-m", job.row.version, "-o",
+            partial.path, "--format", job.format.rawValue,
+          ])
+        // A leftover -tensordata of an earlier output would not belong to the new file.
+        try Pipeline.removeModelFile(job.output)
+        try manager.moveItem(at: partial, to: job.output)
+      },
+      WorkStep("register", "Add to the library (custom.json)", alwaysRun: true) { context in
+        if let backup = try CustomJSON.register([customJSONEntry(for: job)], in: job.models) {
+          context.log("Backup of custom.json: \(backup.lastPathComponent)")
+        }
+      },
+    ]
+  }
+}
