@@ -173,3 +173,29 @@ extension Quantization {
     ]
   }
 }
+
+extension Quantization {
+  /// `QuantI8x --list`'s standard output (the models of the folder, as JSON).
+  public static func list(models: URL, helpers: URL) async throws -> Data {
+    try await Task.detached {
+      let process = Process()
+      process.executableURL = helpers.appendingPathComponent("QuantI8x")
+      process.arguments = ["--list", models.path]
+      let output = Pipe()
+      // Errors go to a file: two pipes read one after the other could block the tool.
+      let errors = FileManager.default.temporaryDirectory.appendingPathComponent("quant-\(UUID().uuidString).err")
+      FileManager.default.createFile(atPath: errors.path, contents: nil)
+      defer { try? FileManager.default.removeItem(at: errors) }
+      process.standardOutput = output
+      process.standardError = try FileHandle(forWritingTo: errors)
+      try process.run()
+      let data = output.fileHandleForReading.readDataToEndOfFile()
+      process.waitUntilExit()
+      guard process.terminationStatus == 0 else {
+        let text = (try? String(contentsOf: errors, encoding: .utf8)) ?? ""
+        throw FiboError.message("The models could not be listed.\n\(text.suffix(600))")
+      }
+      return data
+    }.value
+  }
+}

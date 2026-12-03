@@ -1,9 +1,9 @@
 #!/bin/bash
 # Builds "Model Converter.app" in build/. The conversion tools come from the Draw Things fork
-# (branch dthub-engine, see README): FORK=/path/to/fork builds them if they are missing.
+# (branch vae-converters, see README): FORK=/path/to/fork builds them if they are missing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-FORK="${FORK:-$HOME/Software developement/DT Hub/Developer-krea2/fork-ming-layer}"
+FORK="${FORK:-$HOME/Software developement/DT Hub/Developer-krea2/fork-vae}"
 APP="build/Model Converter.app"
 
 # Always built: an older binary may lack a conversion the app now offers (the build is quick when nothing changed).

@@ -44,6 +44,11 @@ registers them in the models folder's `custom.json`:
   (patches `0022`-`0029`); an 8-bit S model converted with this tab has been used in DT Hub. It converts in its work folder, so
   an 8-bit S run leaves an f16 model already in the models folder alone (its own intermediate is deleted, not trashed).
 
+- **Quantize**: lists the diffusion models of the models folder (custom.json and the engine's catalogue), reads from
+  each file whether it is already quantized, and quantizes the unquantized ones to i8x, q8p or q6p as a new file with its
+  own custom.json entry; the original is not changed. Needs patch `0031`. Only i8x for Fibo 2.0, Ming-Image and
+  Kandinsky ImageSR has been tried; the other combinations are marked experimental.
+
 The Any-safetensors and MiniMax H3 tabs are new in 1.1 and have only been tested with stand-in tools, not on real weights.
 
 **Licence.** Fibo 2.0 is CC BY-NC 4.0 (non-commercial, credit to Bria). The app contains and downloads no weights: you log in
@@ -64,12 +69,10 @@ With 8-bit S only, the full-precision intermediates are moved to the Trash. `cus
 Scripts/build-app.sh      # writes build/Model Converter.app
 swift test                # merge, custom.json and pipeline (with stand-in tools)
 ```
-The conversion tools are built from the Draw Things fork checkout (`FORK`, default `~/Software developement/DT Hub/Developer-krea2/fork-ming-layer`, branch
-`dthub-engine`: SwiftPM targets `ModelConverter` and `QuantI8x`, an i8x variant of the fork's `ModelQuantizer` that also knows
-the MiniMax H3 Image and Ming-Image rules). The patches are in `Third-party/`. The Kandinsky ImageSR tab
-needs tools built from the fork's `kandinsky-sr` branch (`FORK=…/Developer-krea2/fork-kandinsky Scripts/build-app.sh`);
-with the default checkout its conversion fails. The VAE tab's FLUX.2 and Qwen Image choices also need patch `0030`
-(branch `vae-converters`, `FORK=…/Developer-krea2/fork-vae`, which includes Kandinsky). The tools are copied into the app (`Contents/Helpers`).
+The conversion tools are built from the Draw Things fork checkout (`FORK`, default
+`~/Software developement/DT Hub/Developer-krea2/fork-vae`, branch `vae-converters`: SwiftPM targets `ModelConverter` and
+`QuantI8x`, a variant of the fork's `ModelQuantizer` that also knows the MiniMax H3 Image, Ming-Image and Kandinsky rules).
+The patches are in `Third-party/`. The tools are copied into the app (`Contents/Helpers`).
 
 ## Credits and third-party tools
 

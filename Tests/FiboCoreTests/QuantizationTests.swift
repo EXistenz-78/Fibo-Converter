@@ -196,3 +196,27 @@ final class QuantizationStepsTests: XCTestCase {
     XCTAssertTrue(exists("m_q6p.ckpt"))
   }
 }
+
+final class QuantizationListTests: XCTestCase {
+  func testListReadsStandardOutputOnlyAndReportsFailures() async throws {
+    let helpers = FileManager.default.temporaryDirectory.appendingPathComponent("qlist-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: helpers) }
+    let tool = helpers.appendingPathComponent("QuantI8x")
+    func script(_ body: String) throws {
+      try ("#!/bin/bash\n[ \"$1\" = --list ] || exit 4\n" + body).write(to: tool, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+    }
+    // More than a pipe holds, so a reader that waits for the exit first would hang.
+    try script("echo warning >&2; head -c 300000 /dev/zero | tr '\\0' ' '; echo '[]'")
+    let data = try await Quantization.list(models: helpers, helpers: helpers)
+    XCTAssertEqual(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), "[]")
+    try script("echo boom >&2; exit 3")
+    do {
+      _ = try await Quantization.list(models: helpers, helpers: helpers)
+      XCTFail("expected a failure")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("boom"))
+    }
+  }
+}

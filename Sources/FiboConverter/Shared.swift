@@ -176,6 +176,7 @@ struct RunBox: View {
   var run: RunController
   var canStart: Bool
   var hint: String?
+  var showsStart = true
   var start: () -> Void
 
   var body: some View {
@@ -184,7 +185,7 @@ struct RunBox: View {
         HStack {
           if run.isRunning {
             Button("Stop") { run.cancel() }
-          } else {
+          } else if showsStart {
             Button(run.failed ? "Continue" : "Convert", action: start)
               .keyboardShortcut(.defaultAction)
               .disabled(!canStart)

@@ -192,6 +192,7 @@ struct ContentView: View {
       MingLayerView().tabItem { Text("Ming Layer") }
       VAEView().tabItem { Text("VAE") }
       KandinskySRView().tabItem { Text("Kandinsky ImageSR") }
+      QuantizeView().tabItem { Text("Quantize") }
     }
     .padding(.top, 8)
   }
