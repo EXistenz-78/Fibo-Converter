@@ -142,6 +142,21 @@ final class QuantizationStepsTests: XCTestCase {
     XCTAssertEqual(entry["autoencoder"] as? String, "vae.ckpt")
   }
 
+  /// Krea 2 names its own file as `clip_encoder`: the copy must not keep needing the original.
+  func testEntryReferencesToTheSourceFileFollowTheNewFile() throws {
+    var job = try job()
+    job.row.specification = try JSONSerialization.data(withJSONObject: [
+      "file": "m_f16.ckpt", "clip_encoder": "m_f16.ckpt", "text_encoder": "te.ckpt",
+      "stage_models": ["m_f16.ckpt", "other.ckpt"], "nested": ["encoder": "m_f16.ckpt", "scale": 16],
+    ])
+    let entry = try Quantization.customJSONEntry(for: job)
+    XCTAssertEqual(entry["clip_encoder"] as? String, "m_q6p.ckpt")
+    XCTAssertEqual(entry["text_encoder"] as? String, "te.ckpt")
+    XCTAssertEqual(entry["stage_models"] as? [String], ["m_q6p.ckpt", "other.ckpt"])
+    XCTAssertEqual((entry["nested"] as? [String: Any])?["encoder"] as? String, "m_q6p.ckpt")
+    XCTAssertEqual((entry["nested"] as? [String: Any])?["scale"] as? Int, 16)
+  }
+
   func testRunsQuantizerOnPartialThenRenamesAndRegisters() async throws {
     try await run(job())
     let arguments = try XCTUnwrap(text("m_q6p.ckpt"))

@@ -130,11 +130,22 @@ public struct QuantizeJob: Sendable {
 
 extension Quantization {
   public static func customJSONEntry(for job: QuantizeJob) throws -> [String: Any] {
-    guard var entry = try JSONSerialization.jsonObject(with: job.row.specification) as? [String: Any]
+    guard let source = try JSONSerialization.jsonObject(with: job.row.specification) as? [String: Any]
     else { throw FiboError.message("The model specification is missing.") }
+    // Every reference to the source file, not only "file": Krea 2 also names it as "clip_encoder".
+    var entry = source.mapValues { renaming($0, from: job.row.file, to: job.outputName) }
     entry["file"] = job.outputName
     entry["name"] = "\(job.row.name) (\(job.format.rawValue))"
     return entry
+  }
+
+  private static func renaming(_ value: Any, from old: String, to new: String) -> Any {
+    switch value {
+    case let text as String: return text == old ? new : text
+    case let list as [Any]: return list.map { renaming($0, from: old, to: new) }
+    case let object as [String: Any]: return object.mapValues { renaming($0, from: old, to: new) }
+    default: return value
+    }
   }
 
   /// Both steps always run: a quantization is never resumed from an earlier one.
