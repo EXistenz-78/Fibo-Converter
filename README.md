@@ -1,6 +1,6 @@
 # Model Converter
 
-A small macOS app with seven tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
+A small macOS app with eight tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
 registers them in the models folder's `custom.json`:
 
 - **Fibo 2.0 Edit Turbo**: merges the two transformer files of [briaai/Fibo-2.0-edit-turbo](https://huggingface.co/briaai/Fibo-2.0-edit-turbo),
@@ -26,7 +26,7 @@ registers them in the models folder's `custom.json`:
   Layer files of Comfy-Org/Ming-Image (about 49 GB); the result adds about 8 GB. It runs on the server of DT Hub 1.10.0+:
   the design as the start image, batch size = layers + 1, guidance 3.
 
-- **Ming-Image 0.2**: the tabs *Ming-Image* and *Ming Layer* have a release switch. 0.1 need not be converted first:
+- **Ming-Image 0.2** (new in 1.6): the tabs *Ming-Image* and *Ming Layer* have a release switch. 0.1 need not be converted first:
   the tabs list only the files still needed. Design 0.2: the model from Comfy-Org/Ming-Image and the connector and
   projection files of [inclusionAI/Ming-Image-0.2-Design](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design)
   (about 19 GB; their checksum is checked, because other releases use the same names and sizes). Without the shared
@@ -52,7 +52,7 @@ registers them in the models folder's `custom.json`:
   (patches `0022`-`0029`); an 8-bit S model converted with this tab has been used in DT Hub. It converts in its work folder, so
   an 8-bit S run leaves an f16 model already in the models folder alone (its own intermediate is deleted, not trashed).
 
-- **Quantize**: lists the diffusion models of the models folder (custom.json and the engine's catalogue), reads from
+- **Quantize** (new in 1.6): lists the diffusion models of the models folder (custom.json and the engine's catalogue), reads from
   each file whether it is already quantized, and quantizes the unquantized ones to i8x, q8p or q6p as a new file with its
   own custom.json entry; the original is not changed. Needs patches `0031`-`0032`. Only i8x for Fibo 2.0, Ming-Image, MOSS Image and
   Kandinsky ImageSR has been tried; the other combinations are marked experimental.
