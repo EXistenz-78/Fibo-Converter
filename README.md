@@ -26,6 +26,14 @@ registers them in the models folder's `custom.json`:
   Layer files of Comfy-Org/Ming-Image (about 49 GB); the result adds about 8 GB. It runs on the server of DT Hub 1.10.0+:
   the design as the start image, batch size = layers + 1, guidance 3.
 
+- **Ming-Image 0.2**: the tabs *Ming-Image* and *Ming Layer* have a release switch. 0.1 need not be converted first:
+  the tabs list only the files still needed. Design 0.2: the model from Comfy-Org/Ming-Image and the connector and
+  projection files of [inclusionAI/Ming-Image-0.2-Design](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design)
+  (about 19 GB; their checksum is checked, because other releases use the same names and sizes). Without the shared
+  files in the models folder also the 0.1 text encoder and the VAE of Comfy-Org (about 55 GB in all; Comfy-Org has no
+  full-precision 0.2 text encoder of Design). Design-Layer 0.2: its two Comfy-Org files, plus the VAE if missing (about
+  49 GB). Same settings as 0.1.
+
 - **VAE** (new in 1.5): converts another VAE (a safetensors file) for MiniMax H3 Image, Qwen Image 2.1, FLUX.2 / MOSS Image or
   Krea 2 / Qwen Image to a ckpt named
   `<name>_vae_f16.ckpt` in the models folder, so a model can use it instead of its own (DT Hub's Models tab lists it

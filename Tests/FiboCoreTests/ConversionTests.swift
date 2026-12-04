@@ -236,7 +236,7 @@ extension ConversionTests {
   // MARK: Ming-Image Design-Layer
 
   func testMingLayerNeedsDesignFirst() async throws {
-    XCTAssertEqual(MingLayerConversion.missingDesignFiles(in: models).count, 5)
+    XCTAssertEqual(MingLayerConversion.missingDesignFiles(in: models).count, 4)
     let job = MingLayerJob(
       modelFile: try input("layer.safetensors"), textEncoderFile: try input("layer-encoder.safetensors"),
       models: models, work: models.appendingPathComponent("_w"), helpers: helpers, precision: .eightBitS)
@@ -249,7 +249,7 @@ extension ConversionTests {
   }
 
   func testMingLayerBuildsTheEncoderFromDesignsAndRegisters() async throws {
-    for file in MingLayerOutputs.designFiles {
+    for file in MingLayerOutputs.designFiles + [MingOutputs.textEncoder + "-tensordata"] {
       try Data(file.utf8).write(to: models.appendingPathComponent(file))
     }
     _ = try script(
@@ -383,10 +383,14 @@ final class MingLayerRealConversionTests: XCTestCase {
       let helpers = env["MING_REAL_HELPERS"], let models = env["MING_LAYER_REAL_MODELS"]
     else { throw XCTSkip("Set MING_LAYER_REAL_MODEL, MING_LAYER_REAL_ENCODER, MING_REAL_HELPERS and MING_LAYER_REAL_MODELS.") }
     let folder = URL(fileURLWithPath: models)
+    // MING_LAYER_REAL_VERSION=0.2 converts that release.
+    let version = env["MING_LAYER_REAL_VERSION"].flatMap(MingVersion.init(rawValue:)) ?? .v01
     let job = MingLayerJob(
       modelFile: URL(fileURLWithPath: model), textEncoderFile: URL(fileURLWithPath: encoder), models: folder,
-      work: folder.appendingPathComponent("_ming-layer-work"), helpers: URL(fileURLWithPath: helpers),
-      precision: .eightBitS)
+      work: folder.appendingPathComponent(version.workFolder("_ming-layer")), helpers: URL(fileURLWithPath: helpers),
+      precision: .eightBitS, version: version,
+      // As the app does: 0.2 builds the shared files that are missing.
+      shared: version == .v02 ? MingSharedSources(encoderFile: nil, vaeFile: nil) : nil)
     try await WorkRunner().run(MingLayerConversion.steps(job), work: job.work) { event in print(event) }
   }
 }
