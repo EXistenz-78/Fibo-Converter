@@ -1,0 +1,301 @@
+From c6352e7fd95d77f85e7908616fa77a1bf5992e44 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 10:19:17 +0100
+Subject: [PATCH 34/35] ModelConverter --ideogram-4-6: Ideogram 4.6 transformer
+ with its reference projector
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift           |  24 ++++
+ .../ModelOp/Sources/Ideogram4_6Importer.swift |  70 ++++++++++++
+ .../Sources/Models/Ideogram4.swift            |  27 +++++
+ .../Tests/Ideogram46Tests.swift               | 106 ++++++++++++++++++
+ 4 files changed, 227 insertions(+)
+ create mode 100644 Libraries/ModelOp/Sources/Ideogram4_6Importer.swift
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 824cfd5..5e7845c 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -78,6 +78,13 @@ struct Converter: ParsableCommand {
+   )
+   var kandinskySR = false
+ 
++  @Flag(
++    name: .customLong("ideogram-4-6"),
++    help:
++      "Convert the Ideogram 4.6 transformer: --file is its diffusers safetensors with both shards merged into one. Writes <name>_f16.ckpt."
++  )
++  var ideogram4_6 = false
++
+   private struct Specification: Codable {
+     var name: String
+     var file: String
+@@ -132,6 +139,14 @@ struct Converter: ParsableCommand {
+       try convertKandinskySR()
+       return
+     }
++    if ideogram4_6 {
++      // Checked before the import, which would take minutes to turn a wrong file into a model.
++      guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: file)),
++        safeTensors.states.keys.contains(where: { $0.hasSuffix("ref_latent_proj.weight") })
++      else {
++        throw ValidationError("\(file) is not an Ideogram 4.6 transformer (no ref_latent_proj).")
++      }
++    }
+     let fileName = Importer.cleanup(filename: name)
+     let importer = ModelImporter(
+       filePath: file, modelName: fileName,
+@@ -140,6 +155,15 @@ struct Converter: ParsableCommand {
+     let (filePaths, modelVersion, modifier, inspectionResult) = try importer.import { _ in
+     } progress: { _ in
+     }
++    if ideogram4_6 {
++      guard modelVersion == .ideogram4 else {
++        throw ValidationError("\(file) was not recognised as an Ideogram 4 transformer.")
++      }
++      try Ideogram4_6Importer.addReferenceWeights(
++        safetensors: file,
++        ckpt: URL(fileURLWithPath: outputDirectory).appendingPathComponent("\(fileName)_f16.ckpt")
++          .path)
++    }
+     let fileNames = filePaths.map { ($0 as NSString).lastPathComponent }
+     var autoencoder = fileNames.first {
+       $0.hasSuffix("_vae_f16.ckpt")
+diff --git a/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift b/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift
+new file mode 100644
+index 0000000..1f46519
+--- /dev/null
++++ b/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift
+@@ -0,0 +1,70 @@
++import Diffusion
++import Foundation
++import NNC
++
++/// The part of Ideogram 4.6 the Ideogram 4 import does not cover. The transformer is Ideogram 4's
++/// plus a projector for reference image tokens and a second indicator embedding. The latter is
++/// folded into weights that exist already, so the Ideogram 4 graph runs the model unchanged:
++/// - `indicator[i] = embed_image_indicator[i] + reference_latent_indicator[0]` (text and output),
++/// - `ref_proj.bias = ref_latent_proj.bias + embed_image_indicator[0] + reference_latent_indicator[1]`.
++public enum Ideogram4_6Importer {
++  public enum Error: Swift.Error, CustomStringConvertible {
++    case cannotOpen(String)
++    case missingTensor(String)
++    case alreadyAdded(String)
++
++    public var description: String {
++      switch self {
++      case .cannotOpen(let path): return "Cannot open \(path)."
++      case .missingTensor(let name): return "Missing or unexpected tensor: \(name)."
++      case .alreadyAdded(let path): return "\(path) already has the reference weights."
++      }
++    }
++  }
++
++  private static let hidden = 4_608
++  private static let referenceChannels = 512
++
++  public static func addReferenceWeights(safetensors: String, ckpt: String) throws {
++    guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: safetensors)) else {
++      throw Error.cannotOpen(safetensors)
++    }
++    // Read and check everything before touching the checkpoint.
++    func values(_ name: String, _ shape: [Int]) throws -> Tensor<Float> {
++      guard
++        let descriptor = safeTensors.states[name] ?? safeTensors.states["model." + name]
++          ?? safeTensors.states["model.diffusion_model." + name],
++        Array(descriptor.shape) == shape
++      else { throw Error.missingTensor(name) }
++      return try safeTensors.with(descriptor) { Tensor<Float>(from: $0).toCPU() }
++    }
++    let imageIndicator = try values("embed_image_indicator.weight", [2, hidden])
++    let referenceIndicator = try values("reference_latent_indicator.weight", [2, hidden])
++    let weight = try values("ref_latent_proj.weight", [hidden, referenceChannels])
++    let bias = try values("ref_latent_proj.bias", [hidden])
++
++    guard FileManager.default.fileExists(atPath: ckpt) else { throw Error.cannotOpen(ckpt) }
++    let graph = DynamicGraph()
++    guard !Ideogram4HasReferenceProjector(graph: graph, filePath: ckpt) else {
++      throw Error.alreadyAdded(ckpt)
++    }
++    var foldedIndicator = Tensor<Float16>(.CPU, .WC(2, hidden))
++    var foldedBias = Tensor<Float16>(.CPU, .C(hidden))
++    for i in 0..<hidden {
++      foldedIndicator[0, i] = Float16(imageIndicator[0, i] + referenceIndicator[0, i])
++      foldedIndicator[1, i] = Float16(imageIndicator[1, i] + referenceIndicator[0, i])
++      foldedBias[i] = Float16(bias[i] + imageIndicator[0, i] + referenceIndicator[1, i])
++    }
++    var wrote = false
++    graph.openStore(ckpt) { store in
++      guard store.read(like: "indicator_embedding") != nil else { return }
++      store.write("indicator_embedding", tensor: foldedIndicator)
++      store.write(
++        "__ref_proj__[t-ref_latent_proj-0-0]",
++        tensor: Tensor<Float16>(from: weight))
++      store.write("__ref_proj__[t-ref_latent_proj-0-1]", tensor: foldedBias)
++      wrote = true
++    }
++    guard wrote else { throw Error.missingTensor("indicator_embedding") }
++  }
++}
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift b/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
+index 1026f4d..67d3ba0 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
+@@ -15,6 +15,33 @@ func Ideogram4HasUnconditionalDiT(graph: DynamicGraph, filePath: String) -> Bool
+   return hasUnconditionalDiT
+ }
+ 
++/// Ideogram 4.6 files carry one more projector than Ideogram 4 ones, for the reference image tokens:
++/// it is also how the engine tells them apart.
++public func Ideogram4HasReferenceProjector(graph: DynamicGraph, filePath: String) -> Bool {
++  var hasReferenceProjector = false
++  graph.openStore(
++    filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
++  ) { store in
++    hasReferenceProjector = store.read(like: "__ref_proj__[t-ref_latent_proj-0-0]") != nil
++  }
++  return hasReferenceProjector
++}
++
++/// A reference token is 4x4 latents of 32 channels (512 values). Stored under "ref_proj"; the
++/// indicator embeddings of Ideogram 4.6 are already folded into its bias.
++public func Ideogram4ReferenceProjector() -> (ModelWeightMapper, Model) {
++  let x = Input()
++  let referenceProj = Dense(count: 4_608, name: "ref_latent_proj")
++  let out = referenceProj(x)
++  let mapper: ModelWeightMapper = { _ in
++    var mapping = ModelWeightMapping()
++    mapping["ref_latent_proj.weight"] = [referenceProj.weight.name]
++    mapping["ref_latent_proj.bias"] = [referenceProj.bias.name]
++    return mapping
++  }
++  return (mapper, Model([x], [out]))
++}
++
+ public func Ideogram4TimeEmbedding<FloatType: TensorNumeric & BinaryFloatingPoint>(
+   timestep: Float, dim: Int = 4_608, of dataType: FloatType.Type = FloatType.self
+ ) -> Tensor<FloatType> {
+diff --git a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+index f2545e7..e3cc258 100644
+--- a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
++++ b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+@@ -1,4 +1,7 @@
++import Diffusion
++import ModelOp
+ import ModelZoo
++import NNC
+ import XCTest
+ 
+ final class Ideogram46Tests: XCTestCase {
+@@ -25,4 +28,107 @@ final class Ideogram46Tests: XCTestCase {
+     XCTAssertEqual(s.std?[0], 1.63933691)
+     XCTAssertEqual(s.std?[1], 1.63487607)
+   }
++
++  // MARK: - Conversion
++
++  private var folder: URL!
++  private var source: URL { folder.appendingPathComponent("source.safetensors") }
++  private var ckpt: URL { folder.appendingPathComponent("model_f16.ckpt") }
++
++  /// A safetensors with only the tensors the 4.6 step reads, and a checkpoint holding the indicator
++  /// embedding as the Ideogram 4 importer writes it. Every row is a constant, so the sums are exact.
++  private func makeConversionFixture(
++    omitting: String? = nil
++  ) throws {
++    folder = FileManager.default.temporaryDirectory.appendingPathComponent("ig46-\(UUID().uuidString)")
++    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++    let made: URL = folder
++    addTeardownBlock { try? FileManager.default.removeItem(at: made) }
++    func rows(_ values: [Float], width: Int) -> [Float] {
++      values.flatMap { [Float](repeating: $0, count: width) }
++    }
++    var tensors: [(String, [Int], [Float])] = [
++      ("embed_image_indicator.weight", [2, 4_608], rows([0.5, 0.25], width: 4_608)),
++      ("reference_latent_indicator.weight", [2, 4_608], rows([0.125, 2], width: 4_608)),
++      ("ref_latent_proj.weight", [4_608, 512], [Float](repeating: 0.5, count: 4_608 * 512)),
++      ("ref_latent_proj.bias", [4_608], [Float](repeating: 1, count: 4_608)),
++    ]
++    tensors.removeAll { $0.0 == omitting }
++    var header = [String: Any]()
++    var body = Data()
++    for (name, shape, values) in tensors {
++      let begin = body.count
++      values.withUnsafeBufferPointer { body.append(Data(buffer: $0)) }
++      header[name] = ["dtype": "F32", "shape": shape, "data_offsets": [begin, body.count]] as [String: Any]
++    }
++    let json = try JSONSerialization.data(withJSONObject: header)
++    var length = UInt64(json.count).littleEndian
++    var file = Data(bytes: &length, count: 8)
++    file.append(json)
++    file.append(body)
++    try file.write(to: source)
++
++    var indicator = Tensor<Float16>(.CPU, .WC(2, 4_608))
++    for i in 0..<4_608 {
++      indicator[0, i] = 0.5
++      indicator[1, i] = 0.25
++    }
++    DynamicGraph().openStore(ckpt.path) { $0.write("indicator_embedding", tensor: indicator) }
++  }
++
++  private func storedIndicator() -> (Float16, Float16) {
++    var result: (Float16, Float16) = (0, 0)
++    DynamicGraph().openStore(ckpt.path, flags: .readOnly) { store in
++      let tensor = Tensor<Float16>(store.read("indicator_embedding")!).toCPU()
++      result = (tensor[0, 0], tensor[1, 4_607])
++    }
++    return result
++  }
++
++  func testAddingReferenceWeightsFoldsTheIndicators() throws {
++    try makeConversionFixture()
++    try Ideogram4_6Importer.addReferenceWeights(safetensors: source.path, ckpt: ckpt.path)
++    // embed_image_indicator + reference_latent_indicator[0]
++    XCTAssertEqual(storedIndicator().0, 0.625)
++    XCTAssertEqual(storedIndicator().1, 0.375)
++    // The projector as the engine will load it: a zero input gives the bias
++    // (ref_latent_proj.bias + embed_image_indicator[0] + reference_latent_indicator[1]),
++    // the first basis vector adds the first column of the weight.
++    let graph = DynamicGraph()
++    var x = Tensor<Float16>(.CPU, .WC(2, 512))
++    for i in 0..<512 {
++      x[0, i] = 0
++      x[1, i] = i == 0 ? 1 : 0
++    }
++    let input = graph.variable(x.toGPU(0))
++    let (_, projector) = Ideogram4ReferenceProjector()
++    projector.compile(inputs: input)
++    graph.openStore(ckpt.path, flags: .readOnly) { $0.read("ref_proj", model: projector) }
++    let output = projector(inputs: input)[0].as(of: Float16.self).rawValue.toCPU()
++    XCTAssertEqual(output[0, 0], 3.5)
++    XCTAssertEqual(output[0, 4_607], 3.5)
++    XCTAssertEqual(output[1, 0], 4)
++    XCTAssertTrue(Ideogram4HasReferenceProjector(graph: graph, filePath: ckpt.path))
++  }
++
++  func testAddingReferenceWeightsTwiceThrowsAndChangesNothing() throws {
++    try makeConversionFixture()
++    try Ideogram4_6Importer.addReferenceWeights(safetensors: source.path, ckpt: ckpt.path)
++    XCTAssertThrowsError(
++      try Ideogram4_6Importer.addReferenceWeights(safetensors: source.path, ckpt: ckpt.path))
++    XCTAssertEqual(storedIndicator().0, 0.625)
++  }
++
++  func testAMissingTensorIsNamedAndTheCheckpointIsLeftAlone() throws {
++    try makeConversionFixture(omitting: "ref_latent_proj.bias")
++    XCTAssertThrowsError(
++      try Ideogram4_6Importer.addReferenceWeights(safetensors: source.path, ckpt: ckpt.path)
++    ) { XCTAssertTrue("\($0)".contains("ref_latent_proj.bias")) }
++    XCTAssertEqual(storedIndicator().0, 0.5)
++  }
++
++  func testAnIdeogram4FileHasNoReferenceProjector() throws {
++    try makeConversionFixture()
++    XCTAssertFalse(Ideogram4HasReferenceProjector(graph: DynamicGraph(), filePath: ckpt.path))
++  }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

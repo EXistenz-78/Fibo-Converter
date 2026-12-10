@@ -1,6 +1,6 @@
 # Model Converter
 
-A small macOS app with eight tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
+A small macOS app with nine tabs that turns model files into models Draw Things, Atelier and DT Hub can run, and
 registers them in the models folder's `custom.json`:
 
 - **Fibo 2.0 Edit Turbo**: merges the two transformer files of [briaai/Fibo-2.0-edit-turbo](https://huggingface.co/briaai/Fibo-2.0-edit-turbo),
@@ -52,6 +52,14 @@ registers them in the models folder's `custom.json`:
   (patches `0022`-`0029`); an 8-bit S model converted with this tab has been used in DT Hub. It converts in its work folder, so
   an 8-bit S run leaves an f16 model already in the models folder alone (its own intermediate is deleted, not trashed).
 
+- **Ideogram 4.6** (new in 1.7): merges the two transformer files of
+  [ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) (about 18.6 GB), converts the model
+  and quantizes it to 8-bit S (about 9.5 GB; f16 about 18.6 GB). Needs `qwen_3_vl_8b_instruct_q8p.ckpt` and
+  `flux_2_vae_f16.ckpt` already in the models folder (an Ideogram 4 download brings both) and about 57 GB free while it
+  runs. Text to image only for now. Use 12 steps, guidance 1, Shift 1, DDIM Trailing. Read its licence: non-commercial,
+  with commercial use only under US$1M of yearly revenue. It runs only on a server with patches `0033`-`0035`. Tested
+  with stand-in tools only, not yet on the real weights.
+
 - **Quantize** (new in 1.6): lists the diffusion models of the models folder (custom.json and the engine's catalogue), reads from
   each file whether it is already quantized, and quantizes the unquantized ones to i8x, q8p or q6p as a new file with its
   own custom.json entry; the original is not changed. Needs patches `0031`-`0032`. Only i8x for Fibo 2.0, Ming-Image, MOSS Image and
@@ -78,7 +86,7 @@ Scripts/build-app.sh      # writes build/Model Converter.app
 swift test                # merge, custom.json and pipeline (with stand-in tools)
 ```
 The conversion tools are built from the Draw Things fork checkout (`FORK`, default
-`~/Software developement/DT Hub/Developer-krea2/fork-vae`, branch `vae-converters`: SwiftPM targets `ModelConverter` and
+`~/Software developement/DT Hub/Developer-krea2/fork-vae`, branch `ideogram-4-6`: SwiftPM targets `ModelConverter` and
 `QuantI8x`, a variant of the fork's `ModelQuantizer` that also knows the MiniMax H3 Image, Ming-Image and Kandinsky rules).
 The patches are in `Third-party/`. The tools are copied into the app (`Contents/Helpers`).
 

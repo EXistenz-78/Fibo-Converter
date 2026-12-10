@@ -1,0 +1,208 @@
+From 70ae49ff2d97874881788da0fb4db9c024934937 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 10:25:30 +0100
+Subject: [PATCH 35/35] Ideogram 4.6: its logit-normal sigma schedule,
+ resolution as a shift factor
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/LocalImageGenerator.swift         | 52 ++++++++++++-
+ .../Sources/Ideogram4_6Schedule.swift         | 75 +++++++++++++++++++
+ .../Tests/Ideogram46Tests.swift               | 30 ++++++++
+ 3 files changed, 156 insertions(+), 1 deletion(-)
+ create mode 100644 Libraries/SwiftDiffusion/Sources/Ideogram4_6Schedule.swift
+
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index 4e72499..9aef586 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -340,6 +340,38 @@ extension LocalImageGenerator {
+           stretchesFinestGrid: !h3ImageGrids.isEmpty),
+         weightsCache: weightsCache)
+     }
++    // Ideogram 4.6 on DDIM Trailing, its native Euler sampler, steps on its own logit-normal grid.
++    if type == .dDIMTrailing && scheduler == .samplerDefault
++      && Ideogram4_6Schedule.appliesTo(
++        version: version,
++        hasReferenceProjector: version == .ideogram4
++          && Ideogram4HasReferenceProjector(graph: DynamicGraph(), filePath: filePath))
++    {
++      return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.RFSigmaGridDiscretization>(
++        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
++        qkNorm: qkNorm,
++        dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
++        activationQkScaling: activationQkScaling,
++        activationProjScaling: activationProjScaling,
++        activationFfnProjUpScaling: activationFfnProjUpScaling,
++        activationFfnScaling: activationFfnScaling,
++        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
++        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
++        upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
++        injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
++        injectAttentionKV: injectAttentionKV,
++        injectIPAdapterLengths: injectIPAdapterLengths, lora: lora,
++        classifierFreeGuidance: isCfgEnabled, isGuidanceEmbedEnabled: isGuidanceEmbedEnabled,
++        isQuantizedModel: isQuantizedModel,
++        canRunLoRASeparately: canRunLoRASeparately, deviceProperties: deviceProperties,
++        conditioning: conditioning,
++        tiledDiffusion: tiledDiffusion, teaCache: teaCache, causalInference: causalInference,
++        cfgZeroStar: cfgZeroStar, isBF16: isBF16,
++        discretization: Denoiser.RFSigmaGridDiscretization(
++          parameterization, objective: objective, grids: Ideogram4_6Schedule.sigmaGrids,
++          stretchesFinestGrid: true),
++        weightsCache: weightsCache)
++    }
+     if scheduler != .samplerDefault {
+       return scheduledSampler(
+         from: type, isCfgEnabled: isCfgEnabled, filePath: filePath, modifier: modifier,
+@@ -1657,8 +1689,26 @@ extension LocalImageGenerator {
+     case .rf(let rf):
+       denoiserParameterization = .rf(rf)
+     }
++    let isIdeogram4_6 = Ideogram4_6Schedule.appliesTo(
++      version: modelVersion,
++      hasReferenceProjector: modelVersion == .ideogram4
++        && Ideogram4HasReferenceProjector(
++          graph: DynamicGraph(), filePath: ModelZoo.filePathForModelDownloaded(file)))
+     let shift: Double
+-    if ModelZoo.isResolutionDependentShiftAvailable(
++    if isIdeogram4_6 {
++      // Its own resolution rule, on top of the user's shift (1 is the original schedule); the
++      // generic resolution dependent shift does not apply.
++      let tiledWidth =
++        configuration.tiledDiffusion
++        ? min(configuration.diffusionTileWidth, configuration.startWidth) : configuration.startWidth
++      let tiledHeight =
++        configuration.tiledDiffusion
++        ? min(configuration.diffusionTileHeight, configuration.startHeight)
++        : configuration.startHeight
++      shift = Ideogram4_6Schedule.shift(
++        userShift: Double(configuration.shift),
++        pixels: Int(tiledWidth) * 64 * Int(tiledHeight) * 64)
++    } else if ModelZoo.isResolutionDependentShiftAvailable(
+       modelVersion, isConsistencyModel: ModelZoo.isConsistencyModelForModel(file)),
+       configuration.resolutionDependentShift
+     {
+diff --git a/Libraries/SwiftDiffusion/Sources/Ideogram4_6Schedule.swift b/Libraries/SwiftDiffusion/Sources/Ideogram4_6Schedule.swift
+new file mode 100644
+index 0000000..2fc8b53
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Sources/Ideogram4_6Schedule.swift
+@@ -0,0 +1,75 @@
++import Foundation
++
++/// Ideogram 4.6 dev's sampling schedule (ideogram-oss/ideogram4.6, scheduler.py): a logit-normal grid,
++/// `sigma = expit(mu + 2.25 * ndtri(i / steps))` for i from `steps` down to 0, with
++/// `mu = 1.25 + 0.25 * ln(pixels / 512^2)`. Adding to mu inside the logistic is exactly the flow shift,
++/// so the grid is the one at 512x512 and the resolution is a shift factor.
++public enum Ideogram4_6Schedule {
++  private static let mean = 1.25
++  private static let standardDeviation = 2.25
++  private static let resolutionExponent = 0.25
++  private static let referencePixels = 512 * 512
++  // The original clamps the log SNR to [-15, 18].
++  private static let sigmaMin = 1 - 1 / (1 + exp(-7.5))
++  private static let sigmaMax = 1 - 1 / (1 + exp(9.0))
++
++  public static func appliesTo(version: ModelVersion, hasReferenceProjector: Bool) -> Bool {
++    return version == .ideogram4 && hasReferenceProjector
++  }
++
++  public static func shift(userShift: Double, pixels: Int) -> Double {
++    return userShift * pow(Double(pixels) / Double(referencePixels), resolutionExponent)
++  }
++
++  /// `steps + 1` sigmas from nearly 1 down to exactly 0, where the engine expects a grid to end.
++  public static func sigmaGrid(steps: Int) -> [Double] {
++    return (0...steps).reversed().map { i in
++      if i == 0 { return 0 }
++      if i == steps { return sigmaMax }
++      let y = mean + standardDeviation * inverseNormalCDF(Double(i) / Double(steps))
++      return min(max(1 / (1 + exp(-y)), sigmaMin), sigmaMax)
++    }
++  }
++
++  public static let sigmaGrids: [Int: [Double]] = Dictionary(
++    uniqueKeysWithValues: (1...100).map { ($0, sigmaGrid(steps: $0)) })
++
++  /// The standard normal quantile for p in (0, 1): Acklam's rational approximation, refined by one
++  /// Halley step to full double precision.
++  static public func inverseNormalCDF(_ p: Double) -> Double {
++    let a = [
++      -3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02,
++      -3.066479806614716e+01, 2.506628277459239e+00,
++    ]
++    let b = [
++      -5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01,
++      -1.328068155288572e+01,
++    ]
++    let c = [
++      -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
++      -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00,
++    ]
++    let d = [
++      7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00,
++    ]
++    func tail(_ q: Double) -> Double {
++      return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
++        / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
++    }
++    let x: Double
++    if p < 0.02425 {
++      x = tail((-2 * log(p)).squareRoot())
++    } else if p > 1 - 0.02425 {
++      x = -tail((-2 * log(1 - p)).squareRoot())
++    } else {
++      let q = p - 0.5
++      let r = q * q
++      x =
++        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
++        / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
++    }
++    let error = 0.5 * erfc(-x / 2.0.squareRoot()) - p
++    let u = error * (2 * Double.pi).squareRoot() * exp(x * x / 2)
++    return x - u / (1 + x * u / 2)
++  }
++}
+diff --git a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+index e3cc258..cfab702 100644
+--- a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
++++ b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+@@ -131,4 +131,34 @@ final class Ideogram46Tests: XCTestCase {
+     try makeConversionFixture()
+     XCTAssertFalse(Ideogram4HasReferenceProjector(graph: DynamicGraph(), filePath: ckpt.path))
+   }
++
++  // MARK: - Schedule
++
++  // Reference values from Ideogram's scheduler.py (mean 1.25, std 2.25), computed with Python's NormalDist.
++  func testScheduleMatchesTheOfficialOne() {
++    let expected = [
++      0.999877, 0.987404, 0.968529, 0.9409, 0.901955, 0.848574, 0.7773, 0.684933, 0.569758, 0.433496,
++      0.283595, 0.134501, 0.0,
++    ]
++    let grid = Ideogram4_6Schedule.sigmaGrid(steps: 12)
++    XCTAssertEqual(grid.count, 13)
++    for (a, b) in zip(grid, expected) { XCTAssertEqual(a, b, accuracy: 2e-6) }
++    XCTAssertEqual(
++      Ideogram4_6Schedule.inverseNormalCDF(0.975), 1.959963984540054, accuracy: 1e-9)
++    XCTAssertEqual(Ideogram4_6Schedule.inverseNormalCDF(0.01), -2.326347874040841, accuracy: 1e-9)
++    XCTAssertEqual(Ideogram4_6Schedule.sigmaGrids[12] ?? [], grid)
++    XCTAssertEqual(Ideogram4_6Schedule.sigmaGrids[100]?.count, 101)
++  }
++
++  func testResolutionIsAShiftFactor() {
++    XCTAssertEqual(Ideogram4_6Schedule.shift(userShift: 1, pixels: 512 * 512), 1, accuracy: 1e-12)
++    XCTAssertEqual(Ideogram4_6Schedule.shift(userShift: 1, pixels: 2_048 * 2_048), 2, accuracy: 1e-12)
++    XCTAssertEqual(Ideogram4_6Schedule.shift(userShift: 3, pixels: 2_048 * 2_048), 6, accuracy: 1e-12)
++  }
++
++  func testOnlyIdeogram46FilesChangeSchedule() {
++    XCTAssertTrue(Ideogram4_6Schedule.appliesTo(version: .ideogram4, hasReferenceProjector: true))
++    XCTAssertFalse(Ideogram4_6Schedule.appliesTo(version: .ideogram4, hasReferenceProjector: false))
++    XCTAssertFalse(Ideogram4_6Schedule.appliesTo(version: .flux2, hasReferenceProjector: true))
++  }
+ }
+-- 
+2.54.0 (Apple Git-157)
+
