@@ -10,8 +10,10 @@ l'editing con immagini di riferimento, che è la novità principale della 4.6.
 - Conversione da una scheda di Model Converter, a partire dai file che l'utente scarica da sé.
 
 ## Non obiettivi
-- Magic prompt (la LoRA Qwen3-VL che riscrive i prompt) e verifica delle didascalie JSON.
-- "Snapback" (il ripristino a posteriori dei pixel non modificati) e maschere.
+- Magic prompt per l'editing (prompt `image_to_image`, il Qwen che guarda i riferimenti): si progetta dopo la
+  tappa 2. Quello da testo è fatto, con un progetto a parte in DT Hub.
+- Verifica delle didascalie JSON.
+- Maschere.
 - Pesi fp8 / nf4, addestramento di LoRA, compatibilità delle LoRA di Ideogram 4 (non provata).
 - Funzionare nel server ufficiale di Draw Things: il riferimento è il server di DT Hub.
 - Pubblicare release: serve un via libera a parte.
@@ -87,6 +89,36 @@ all'app nella tappa 1.
 - Sequenza: immagine in uscita, testo, riferimenti. Posizioni dei riferimenti come in `_reference_position_ids`,
   a partire dalla lunghezza del testo.
 - Con riferimenti il prompt non ha il turno finale dell'assistente.
+- La voce già installata in `custom.json` va aggiornata con `modifier: kontext`, senza riconvertire (con copia di
+  riserva). Le conversioni nuove la scrivono già così.
+
+### Tappa 2: snapback (aggiunto il 10/12/2026)
+Il modello rigenera tutti i pixel: anche le zone non citate cambiano un poco, e la deriva si somma quando un
+risultato diventa la sorgente del successivo. Lo snapback rimette i pixel non modificati.
+
+Approcci considerati:
+
+| Approccio | Pro e contro | Esito |
+|---|---|---|
+| **A. In DT Hub, automatico, con interruttore** | nessuna modifica al server; vale in modalità incrementale; solo in DT Hub | **scelto dall'utente** |
+| B. Nel server | vale con qualsiasi programma; per spegnerlo serve un'impostazione nuova nel server | scartato |
+| C. Pulsante sul risultato | non tocca nulla senza che si veda; va premuto ogni volta | scartato |
+
+- **Interruttore** «Ripristina i pixel non modificati», nella scheda Generazione, acceso di serie e ricordato.
+  Si vede solo con un modello di editing della famiglia `ideogram_4`.
+- **Riferimento:** la tela così come viene inviata (già alle dimensioni dell'uscita); senza tela, la prima immagine
+  del Moodboard, solo se ha le stesse dimensioni in pixel del risultato. Altrimenti non si fa nulla.
+- **Calcolo**, come `snapback.py` ufficiale: differenza media dei canali, sfocatura gaussiana σ 8; è cambiato ciò
+  che arriva a 15; sfumatura di 60 pixel attorno (curva `a²(3 − 2a)`); prima della fusione, colore dell'uscita
+  allineato al riferimento in LAB sull'anello attorno alla zona cambiata (se ha più di 50 pixel).
+- Vale per ogni risultato: RUN singolo, coda, serie, modalità incrementale, richieste via MCP.
+
+Decisioni di chi scrive:
+- Si salva solo l'immagine ripristinata; per avere quella grezza si spegne l'interruttore e si rigenera con lo
+  stesso seed.
+- Un cambiamento leggero su tutta l'immagine può essere annullato in parte: è il limite dichiarato anche da
+  Ideogram, e il motivo dell'interruttore.
+- L'eventuale TIFF a virgola mobile resta come lo produce il modello.
 
 ## Verifiche
 - La curva dei passi: test contro i valori calcolati con la formula ufficiale.
@@ -96,6 +128,9 @@ all'app nella tappa 1.
 - Editing: confronto numerico dell'ingresso dei riferimenti (token e posizioni) con il codice ufficiale, poi prove
   vere con uno e due riferimenti.
 - Se un confronto con PyTorch sul modello intero non sta in memoria, lo si fa su un solo strato.
+- Snapback: i casi dei test ufficiali (pixel non toccati identici al riferimento, uscita identica restituita
+  identica, interruttore spento) e un confronto con la funzione ufficiale su una coppia di immagini vere. Se per il
+  confronto serve installare OpenCV in un ambiente temporaneo, si chiede prima.
 
 ## Rischi
 - Il segno e la scala dell'uscita si presumono uguali a Ideogram 4: lo dice solo la prima immagine vera.
