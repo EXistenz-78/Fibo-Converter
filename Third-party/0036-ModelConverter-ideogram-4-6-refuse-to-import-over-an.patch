@@ -1,0 +1,85 @@
+From 49e745ed404447cb848dcadf8517be96168bee48 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 11:21:28 +0100
+Subject: [PATCH] ModelConverter --ideogram-4-6: refuse to import over an
+ existing output
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Apps/ModelConverter/Converter.swift                  |  4 ++++
+ Libraries/ModelOp/Sources/Ideogram4_6Importer.swift  |  9 +++++++++
+ Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift | 10 ++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/Apps/ModelConverter/Converter.swift b/Apps/ModelConverter/Converter.swift
+index 5e7845c..fc2ef09 100644
+--- a/Apps/ModelConverter/Converter.swift
++++ b/Apps/ModelConverter/Converter.swift
+@@ -148,6 +148,10 @@ struct Converter: ParsableCommand {
+       }
+     }
+     let fileName = Importer.cleanup(filename: name)
++    if ideogram4_6 {
++      try Ideogram4_6Importer.requireNewOutput(
++        ckpt: URL(fileURLWithPath: outputDirectory).appendingPathComponent("\(fileName)_f16.ckpt").path)
++    }
+     let importer = ModelImporter(
+       filePath: file, modelName: fileName,
+       isTextEncoderCustomized: textEncoders,
+diff --git a/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift b/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift
+index 1f46519..44aabd1 100644
+--- a/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift
++++ b/Libraries/ModelOp/Sources/Ideogram4_6Importer.swift
+@@ -12,12 +12,15 @@ public enum Ideogram4_6Importer {
+     case cannotOpen(String)
+     case missingTensor(String)
+     case alreadyAdded(String)
++    case outputExists(String)
+ 
+     public var description: String {
+       switch self {
+       case .cannotOpen(let path): return "Cannot open \(path)."
+       case .missingTensor(let name): return "Missing or unexpected tensor: \(name)."
+       case .alreadyAdded(let path): return "\(path) already has the reference weights."
++      case .outputExists(let path):
++        return "\(path) already exists: delete it, or use another name or folder."
+       }
+     }
+   }
+@@ -25,6 +28,12 @@ public enum Ideogram4_6Importer {
+   private static let hidden = 4_608
+   private static let referenceChannels = 512
+ 
++  /// The Ideogram 4 import writes into an existing store: over an earlier 4.6 result it would restore the
++  /// unfolded indicator and keep the projector, a damaged file that still looks like 4.6.
++  public static func requireNewOutput(ckpt: String) throws {
++    guard !FileManager.default.fileExists(atPath: ckpt) else { throw Error.outputExists(ckpt) }
++  }
++
+   public static func addReferenceWeights(safetensors: String, ckpt: String) throws {
+     guard let safeTensors = SafeTensors(url: URL(fileURLWithPath: safetensors)) else {
+       throw Error.cannotOpen(safetensors)
+diff --git a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+index cfab702..ea592f9 100644
+--- a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
++++ b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+@@ -127,6 +127,16 @@ final class Ideogram46Tests: XCTestCase {
+     XCTAssertEqual(storedIndicator().0, 0.5)
+   }
+ 
++  // Importing over an earlier result rewrites the indicator without the 4.6 part and keeps the projector.
++  func testAnExistingOutputIsRefused() throws {
++    try makeConversionFixture()
++    XCTAssertThrowsError(try Ideogram4_6Importer.requireNewOutput(ckpt: ckpt.path)) {
++      XCTAssertTrue("\($0)".contains("already exists"))
++    }
++    XCTAssertNoThrow(
++      try Ideogram4_6Importer.requireNewOutput(ckpt: folder.appendingPathComponent("new_f16.ckpt").path))
++  }
++
+   func testAnIdeogram4FileHasNoReferenceProjector() throws {
+     try makeConversionFixture()
+     XCTAssertFalse(Ideogram4HasReferenceProjector(graph: DynamicGraph(), filePath: ckpt.path))
+-- 
+2.54.0 (Apple Git-157)
+

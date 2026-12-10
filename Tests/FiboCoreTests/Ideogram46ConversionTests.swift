@@ -129,6 +129,20 @@ final class Ideogram46ConversionTests: XCTestCase {
       "diffusion_pytorch_model-00002-of-00002-1.safetensors")
   }
 
+  /// Ideogram 4.6's shards have Fibo's names: with those downloaded first, the browser numbers Fibo's.
+  func testFiboFindsItsShardsAlsoWhenTheBrowserNumberedThem() throws {
+    let downloads = root.appendingPathComponent("downloads")
+    try manager.createDirectory(at: downloads, withIntermediateDirectories: true)
+    try file("diffusion_pytorch_model-00001-of-00002.safetensors", size: Ideogram46Conversion.shard1.size, in: downloads)
+    try file("diffusion_pytorch_model-00001-of-00002 (1).safetensors", size: FiboSources.shard1.size, in: downloads)
+    try file("diffusion_pytorch_model-00002-of-00002-1.safetensors", size: FiboSources.shard2.size, in: downloads)
+    let found = FiboSources.locate(in: downloads)
+    XCTAssertEqual(
+      found[FiboSources.shard1]?.lastPathComponent, "diffusion_pytorch_model-00001-of-00002 (1).safetensors")
+    XCTAssertEqual(
+      found[FiboSources.shard2]?.lastPathComponent, "diffusion_pytorch_model-00002-of-00002-1.safetensors")
+  }
+
   func testMissingDependencies() throws {
     XCTAssertEqual(
       Ideogram46Conversion.missingDependencies(in: models),

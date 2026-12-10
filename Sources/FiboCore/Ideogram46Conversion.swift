@@ -42,27 +42,7 @@ public enum Ideogram46Conversion {
   /// Fibo's transformer files have the same names, so a browser saves these as "name (1)" or "name-1": any such
   /// name is accepted, and the exact size says which file it is.
   public static func locate(in folder: URL) -> [RequiredFile: URL] {
-    var found = [RequiredFile: URL]()
-    let patterns = [shard1, shard2].map { file in
-      let stem = NSRegularExpression.escapedPattern(for: (file.name as NSString).deletingPathExtension)
-      return (file: file, pattern: "^\(stem)( \\([0-9]+\\)|-[0-9]+)?\\.safetensors$")
-    }
-    guard
-      let enumerator = FileManager.default.enumerator(
-        at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-        options: [.skipsHiddenFiles, .skipsPackageDescendants])
-    else { return found }
-    for case let url as URL in enumerator {
-      if enumerator.level > 3 { enumerator.skipDescendants() }
-      for (file, pattern) in patterns where found[file] == nil {
-        guard url.lastPathComponent.range(of: pattern, options: .regularExpression) != nil,
-          let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-          values.isRegularFile == true, Int64(values.fileSize ?? -1) == file.size
-        else { continue }
-        found[file] = url
-      }
-    }
-    return found
+    FiboSources.locate([shard1, shard2], in: folder, acceptingNumberedCopies: true)
   }
 
   public static func missingDependencies(in models: URL) -> [String] {

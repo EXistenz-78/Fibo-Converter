@@ -35,11 +35,14 @@ public enum FiboSources {
 
   /// Looks for each required file under `folder` (three levels deep). Missing files map to nil.
   public static func locate(in folder: URL) -> [RequiredFile: URL] {
-    locate(all, in: folder)
+    locate(all, in: folder, acceptingNumberedCopies: true)
   }
 
-  /// Looks for the given files under `folder`.
-  public static func locate(_ files: [RequiredFile], in folder: URL) -> [RequiredFile: URL] {
+  /// Looks for the given files under `folder`. With `acceptingNumberedCopies` a name the browser numbered
+  /// ("name (1)", "name-1") also counts: for files other models share the name of, where the size tells them apart.
+  public static func locate(
+    _ files: [RequiredFile], in folder: URL, acceptingNumberedCopies: Bool = false
+  ) -> [RequiredFile: URL] {
     let all = files
     var found = [RequiredFile: URL]()
     let manager = FileManager.default
@@ -50,13 +53,25 @@ public enum FiboSources {
     else { return found }
     for case let url as URL in enumerator {
       if enumerator.level > 3 { enumerator.skipDescendants() }
-      guard let file = all.first(where: { $0.name == url.lastPathComponent }), found[file] == nil,
+      let name = url.lastPathComponent
+      let named = all.filter { file in
+        found[file] == nil
+          && (file.name == name || (acceptingNumberedCopies && isNumberedCopy(name, of: file.name)))
+      }
+      guard !named.isEmpty,
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-        values.isRegularFile == true, Int64(values.fileSize ?? -1) == file.size
+        values.isRegularFile == true,
+        let file = named.first(where: { $0.size == Int64(values.fileSize ?? -1) })
       else { continue }
       found[file] = url
     }
     return found
+  }
+
+  private static func isNumberedCopy(_ name: String, of original: String) -> Bool {
+    let stem = NSRegularExpression.escapedPattern(for: (original as NSString).deletingPathExtension)
+    let ext = NSRegularExpression.escapedPattern(for: (original as NSString).pathExtension)
+    return name.range(of: "^\(stem)( \\([0-9]+\\)|-[0-9]+)\\.\(ext)$", options: .regularExpression) != nil
   }
 }
 

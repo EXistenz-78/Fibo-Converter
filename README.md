@@ -57,8 +57,8 @@ registers them in the models folder's `custom.json`:
   and quantizes it to 8-bit S (about 9.5 GB; f16 about 18.6 GB). Needs `qwen_3_vl_8b_instruct_q8p.ckpt` and
   `flux_2_vae_f16.ckpt` already in the models folder (an Ideogram 4 download brings both) and about 57 GB free while it
   runs. Text to image only for now. Use 12 steps, guidance 1, Shift 1, DDIM Trailing. Read its licence: non-commercial,
-  with commercial use only under US$1M of yearly revenue. It runs only on a server with patches `0033`-`0035`. Tested
-  with stand-in tools only, not yet on the real weights.
+  with commercial use only under US$1M of yearly revenue. It runs only on a server with patches `0033`-`0036`. Tried with
+  zero-filled stand-ins of the real files (conversion, 8-bit S, a run of the engine), not yet on the real weights.
 
 - **Quantize** (new in 1.6): lists the diffusion models of the models folder (custom.json and the engine's catalogue), reads from
   each file whether it is already quantized, and quantizes the unquantized ones to i8x, q8p or q6p as a new file with its
