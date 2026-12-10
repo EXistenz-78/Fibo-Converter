@@ -1,0 +1,294 @@
+From 677096b9d750e27b84e8775e6abf9d21f02bb387 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 18:23:54 +0100
+Subject: [PATCH 38/41] Ideogram 4.6: image editing with reference latents
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/LocalImageGenerator.swift         | 62 ++++++++++++++++---
+ .../Sources/Models/UNetProtocol.swift         | 32 +++++++---
+ .../Sources/UNetFixedEncoder.swift            | 56 ++++++++++++++++-
+ 3 files changed, 131 insertions(+), 19 deletions(-)
+
+diff --git a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+index 9aef586..2e107e0 100644
+--- a/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
++++ b/Libraries/LocalImageGenerator/Sources/LocalImageGenerator.swift
+@@ -2385,10 +2385,13 @@ extension LocalImageGenerator {
+         paddingLength: paddedTextEncodingLength)
+       return result
+     case .ideogram4:
+-      let promptWithTemplate =
+-        "<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n"
+-      let negativePromptWithTemplate =
+-        "<|im_start|>user\n\(negativeText)<|im_end|>\n<|im_start|>assistant\n"
++      // Images to edit are passed with the kontext modifier: the canvas, then the shuffles.
++      // Ideogram 4.6 edits without guidance: the same text on both sides keeps the reference
++      // positions right and leaves guidance without effect.
++      let references = (modifier == .kontext || modifier == .kontextKv) ? images : 0
++      let promptWithTemplate = Ideogram4Prompt(text, references: references)
++      let negativePromptWithTemplate = Ideogram4Prompt(
++        references > 0 ? text : negativeText, references: references)
+       return tokenize(
+         graph: graph, tokenizer: tokenizerQwen3, text: promptWithTemplate,
+         negativeText: negativePromptWithTemplate,
+@@ -4046,6 +4049,12 @@ extension LocalImageGenerator {
+     return (c, extraProjection)
+   }
+ 
++  private func promptImageCount(
++    _ shuffles: [(Tensor<FloatType>, Float)], version: ModelVersion
++  ) -> Int {
++    return version == .ideogram4 ? shuffles.filter { $0.1 > 0 }.count : shuffles.count
++  }
++
+   private func encodeImageCond(
+     startHeight: Int, startWidth: Int, graph: DynamicGraph,
+     image: DynamicGraph.Tensor<FloatType>?, depth: DynamicGraph.Tensor<FloatType>?,
+@@ -4139,8 +4148,43 @@ extension LocalImageGenerator {
+         .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
+         .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .cosmos2_5_2b,
+         .cosmos2_5_2_9b, .seedvr2_3b,
+-        .seedvr2_7b, .kandinskySR, .ideogram4, .minimaxH3:
++        .seedvr2_7b, .kandinskySR, .minimaxH3:
+         return (nil, [])
++      case .ideogram4:
++        // Ideogram 4.6 editing: the canvas, then each moodboard picture, keeping its proportions.
++        guard modifier == .kontext || modifier == .kontextKv else { return (nil, []) }
++        var sources = [DynamicGraph.Tensor<FloatType>]()
++        if let image = image {
++          sources.append(image)
++        }
++        for shuffle in shuffles where shuffle.1 > 0 {
++          sources.append(graph.variable(shuffle.0.toGPU(0)))
++        }
++        let sizes = Ideogram4ReferenceSizes(
++          sources.map { (height: $0.shape[1], width: $0.shape[2]) },
++          outputHeight: startHeight * 8, outputWidth: startWidth * 8)
++        let encoded = zip(sources, sizes).map { source, size in
++          let shape = source.shape
++          var fitted = source[0..<1, 0..<shape[1], 0..<shape[2], 0..<3].copied()
++          // Box-filter by whole factors first so large images don't alias when shrunk.
++          let reduction = min(shape[1] / size.height, shape[2] / size.width)
++          if reduction >= 2 {
++            fitted = Functional.averagePool(
++              fitted, filterSize: [reduction, reduction],
++              hint: Hint(stride: [reduction, reduction]))
++          }
++          let fittedShape = fitted.shape
++          if fittedShape[1] != size.height || fittedShape[2] != size.width {
++            fitted = Upsample(
++              .bilinear, widthScale: Float(size.width) / Float(fittedShape[2]),
++              heightScale: Float(size.height) / Float(fittedShape[1]))(fitted)
++          }
++          // The first 32 channels are the mean.
++          let latent = firstStage.encode(fitted, encoder: nil, cancellation: { _ in }).0
++          return firstStage.scale(
++            latent[0..<1, 0..<latent.shape[1], 0..<latent.shape[2], 0..<32].copied())
++        }
++        return (nil, encoded)
+       case .krea2, .mingImage:
+         // Krea 2 edit LoRAs read the source image(s) as clean latents with the target's grid: the
+         // canvas when there is one, then each moodboard image. Each is center-cropped to the
+@@ -5141,7 +5185,7 @@ extension LocalImageGenerator {
+       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
+       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
+       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
+-      images: (image == nil ? 0 : 1) + shuffles.count, audios: audio == nil ? 0 : 1
++      images: (image == nil ? 0 : 1) + promptImageCount(shuffles, version: modelVersion), audios: audio == nil ? 0 : 1
+     )
+     return graph.withNoGrad {
+       let injectedTextEmbeddings = generateInjectedTextEmbeddings(
+@@ -6509,7 +6553,7 @@ extension LocalImageGenerator {
+       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
+       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
+       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
+-      images: 1 + shuffles.count
++      images: 1 + promptImageCount(shuffles, version: modelVersion)
+     )
+     var signposts = Set<ImageGeneratorSignpost>([
+       .textEncoded, .imageEncoded, .sampling(sampling.steps - initTimestep.roundedDownStartStep),
+@@ -8030,7 +8074,7 @@ extension LocalImageGenerator {
+       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
+       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
+       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
+-      images: 1 + shuffles.count
++      images: 1 + promptImageCount(shuffles, version: modelVersion)
+     )
+     signposts.formUnion([
+       .textEncoded, .imageEncoded, .sampling(sampling.steps - initTimestep.roundedDownStartStep),
+@@ -9006,7 +9050,7 @@ extension LocalImageGenerator {
+       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
+       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
+       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
+-      images: 1 + shuffles.count
++      images: 1 + promptImageCount(shuffles, version: modelVersion)
+     )
+     signposts.formUnion([
+       .textEncoded, .imageEncoded, .sampling(sampling.steps), .imageDecoded,
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+index 7abe0c6..f0d049b 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/UNetProtocol.swift
+@@ -3686,9 +3686,15 @@ extension UNetFromNNC {
+       let useUnconditionalDiT = unconditionalUNet != nil
+       let useConditional =
+         useUnconditionalDiT || (isCfgEnabled && tokenLengthCond > tokenLengthUncond)
++      // Ideogram 4.6 reference tokens follow each text.
++      let referenceLength = Ideogram4ReferenceLength(
++        contextLength: textShape[1], tokenLengthUncond: tokenLengthUncond,
++        tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled && !useUnconditionalDiT)
++      let uncondLength = tokenLengthUncond + referenceLength
++      let condLength = tokenLengthCond + referenceLength
+       let textOffset =
+-        useUnconditionalDiT ? 0 : (isCfgEnabled && useConditional ? tokenLengthUncond : 0)
+-      let textLength = useConditional || !isCfgEnabled ? tokenLengthCond : tokenLengthUncond
++        useUnconditionalDiT ? 0 : (isCfgEnabled && useConditional ? uncondLength : 0)
++      let textLength = useConditional || !isCfgEnabled ? condLength : uncondLength
+       let textInput = text[
+         0..<batchSize, textOffset..<(textOffset + textLength), 0..<textShape[2]
+       ].copied()
+@@ -4581,8 +4587,13 @@ extension UNetFromNNC {
+         let text = DynamicGraph.Tensor<FloatType>(restInputs[0])
+         let textShape = text.shape
+         precondition(textShape.count == 3 && textShape[0] == batchSize)
++        let condLength =
++          tokenLengthCond
++          + Ideogram4ReferenceLength(
++            contextLength: textShape[1], tokenLengthUncond: tokenLengthUncond,
++            tokenLengthCond: tokenLengthCond, isCfgEnabled: false)
+         let textCond = text[
+-          0..<batchSize, 0..<tokenLengthCond, 0..<textShape[2]
++          0..<batchSize, 0..<condLength, 0..<textShape[2]
+         ].copied()
+         let etCond = unet(
+           inputs: xCond,
+@@ -4604,12 +4615,17 @@ extension UNetFromNNC {
+       let text = DynamicGraph.Tensor<FloatType>(restInputs[0])
+       let textShape = text.shape
+       precondition(textShape.count == 3)
++      let referenceLength = Ideogram4ReferenceLength(
++        contextLength: textShape[1], tokenLengthUncond: tokenLengthUncond,
++        tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled)
++      let uncondLength = tokenLengthUncond + referenceLength
++      let condLength = tokenLengthCond + referenceLength
+       let imageIndicator = restInputs[1]
+       let fixedSuffix = Array(restInputs[2...])
+       let shape = firstInput.shape
+       guard isCfgEnabled else {
+         let textInput = text[
+-          0..<shape[0], 0..<tokenLengthCond, 0..<textShape[2]
++          0..<shape[0], 0..<condLength, 0..<textShape[2]
+         ].copied()
+         let et = unet(
+           inputs: firstInput, [textInput, imageIndicator] + fixedSuffix
+@@ -4624,7 +4640,7 @@ extension UNetFromNNC {
+           (shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]
+         ].copied()
+         let textCond = text[
+-          0..<batchSize, tokenLengthUncond..<(tokenLengthUncond + tokenLengthCond),
++          0..<batchSize, uncondLength..<(uncondLength + condLength),
+           0..<textShape[2]
+         ].copied()
+         etCond = unet(
+@@ -4638,7 +4654,7 @@ extension UNetFromNNC {
+           0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]
+         ].copied()
+         let textUncond = text[
+-          0..<batchSize, 0..<tokenLengthUncond, 0..<textShape[2]
++          0..<batchSize, 0..<uncondLength, 0..<textShape[2]
+         ].copied()
+         etUncond = unet(
+           inputs: xUncond, [textUncond, imageIndicator] + fixedSuffix
+@@ -4648,7 +4664,7 @@ extension UNetFromNNC {
+           0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]
+         ].copied()
+         let textUncond = text[
+-          0..<batchSize, 0..<tokenLengthUncond, 0..<textShape[2]
++          0..<batchSize, 0..<uncondLength, 0..<textShape[2]
+         ].copied()
+         etUncond = unet(
+           inputs: xUncond, [textUncond, imageIndicator] + fixedSuffix
+@@ -4661,7 +4677,7 @@ extension UNetFromNNC {
+           (shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]
+         ].copied()
+         let textCond = text[
+-          0..<batchSize, tokenLengthUncond..<(tokenLengthUncond + tokenLengthCond),
++          0..<batchSize, uncondLength..<(uncondLength + condLength),
+           0..<textShape[2]
+         ].copied()
+         etCond = unet(
+diff --git a/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift b/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
+index 1f8f32f..1d754df 100644
+--- a/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
++++ b/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
+@@ -720,12 +720,64 @@ extension UNetFixedEncoder {
+         useUnconditionalDiT
+         ? tokenLengthCond
+         : (isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond)
++      // Reference pictures (Ideogram 4.6 editing): projected here, once, and appended to the text.
++      var context: DynamicGraph.AnyTensor = fixedConditions[0]
++      var referenceGrids = [(height: Int, width: Int)]()
++      if !referenceImages.isEmpty
++        && Ideogram4HasReferenceProjector(graph: graph, filePath: filePath)
++      {
++        referenceGrids = referenceImages.map { (height: $0.shape[1] / 4, width: $0.shape[2] / 4) }
++        let referenceLength = referenceGrids.reduce(0) { $0 + $1.height * $1.width }
++        var tokens = graph.variable(
++          .GPU(0), .HWC(batchSize, referenceLength, 512), of: FloatType.self)
++        var offset = 0
++        for image in referenceImages {
++          let imageTokens = Ideogram4ReferenceTokens(image)
++          let length = imageTokens.shape[1]
++          for i in 0..<batchSize {
++            tokens[i..<(i + 1), offset..<(offset + length), 0..<512] = imageTokens
++          }
++          offset += length
++        }
++        let (_, referenceProjector) = Ideogram4ReferenceProjector()
++        referenceProjector.maxConcurrency = .limit(4)
++        referenceProjector.compile(inputs: tokens)
++        graph.openStore(
++          filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
++        ) { store in
++          store.read(
++            "__ref_proj__", model: referenceProjector,
++            codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData])
++        }
++        let references = referenceProjector(inputs: tokens)[0].as(of: FloatType.self)
++        let text = DynamicGraph.Tensor<FloatType>(context)
++        // With guidance both halves get the references.
++        let textLengths =
++          isCfgEnabled && !useUnconditionalDiT
++          ? [tokenLengthUncond, tokenLengthCond] : [tokenLengthCond]
++        var joined = graph.variable(
++          .GPU(0),
++          .HWC(batchSize, textLength + referenceLength * textLengths.count, 4_608),
++          of: FloatType.self)
++        var source = 0
++        var target = 0
++        for length in textLengths {
++          joined[0..<batchSize, target..<(target + length), 0..<4_608] =
++            text[0..<batchSize, source..<(source + length), 0..<4_608]
++          source += length
++          target += length
++          joined[0..<batchSize, target..<(target + referenceLength), 0..<4_608] = references
++          target += referenceLength
++        }
++        context = joined
++      }
+       let rotary = graph.variable(
+         Ideogram4RotaryPositionEmbedding(
+-          textLength: maxTextLength, gridHeight: h, gridWidth: w, of: FloatType.self
++          textLength: maxTextLength, gridHeight: h, gridWidth: w, referenceGrids: referenceGrids,
++          of: FloatType.self
+         ).toGPU(0))
+       let conditionalConditions =
+-        [fixedConditions[0], fixedConditions[1], rotary] + Array(fixedConditions[2...])
++        [context, fixedConditions[1], rotary] + Array(fixedConditions[2...])
+       guard useUnconditionalDiT else { return (conditionalConditions, nil) }
+ 
+       let (_, unconditionalFixed) = Ideogram4Fixed(
+-- 
+2.54.0 (Apple Git-157)
+

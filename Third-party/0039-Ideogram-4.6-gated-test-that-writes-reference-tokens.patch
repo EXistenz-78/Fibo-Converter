@@ -1,0 +1,87 @@
+From 345a8c566a33edb3ce5886c425a57a10a82e1ec1 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 18:52:21 +0100
+Subject: [PATCH 39/41] Ideogram 4.6: gated test that writes reference tokens
+ for comparison
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Tests/Ideogram46Tests.swift               | 59 +++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+index 2848f93..8e99706 100644
+--- a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
++++ b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+@@ -1,4 +1,6 @@
+ import Diffusion
++import Foundation
++import ImageIO
+ import ModelOp
+ import ModelZoo
+ import NNC
+@@ -263,4 +265,61 @@ final class Ideogram46Tests: XCTestCase {
+     check(20, [14, 14, 14])
+     check(27, [14, 17, 15])
+   }
++
++  // MARK: - Comparison with Ideogram's code (run by hand)
++
++  /// Writes, as Float32, the reference tokens of a picture whose sides are multiples of 32, to compare
++  /// them with `_encode_reference_image` of ideogram-oss/ideogram4.6.
++  func testWritesReferenceTokensForComparison() throws {
++    let environment = ProcessInfo.processInfo.environment
++    guard let png = environment["IDEOGRAM46_REFERENCE_PNG"], let vae = environment["IDEOGRAM46_VAE"],
++      let output = environment["IDEOGRAM46_TOKENS_OUT"]
++    else { throw XCTSkip("set IDEOGRAM46_REFERENCE_PNG, IDEOGRAM46_VAE and IDEOGRAM46_TOKENS_OUT") }
++    let source = try XCTUnwrap(
++      CGImageSourceCreateWithURL(URL(fileURLWithPath: png) as CFURL, nil))
++    let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
++    let width = image.width
++    let height = image.height
++    var bytes = [UInt8](repeating: 0, count: width * height * 4)
++    bytes.withUnsafeMutableBytes { buffer in
++      let context = CGContext(
++        data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
++        bytesPerRow: width * 4, space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
++        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
++      context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++    }
++    var pixels = Tensor<Float16>(.CPU, .NHWC(1, height, width, 3))
++    for y in 0..<height {
++      for x in 0..<width {
++        for c in 0..<3 {
++          pixels[0, y, x, c] = Float16(Float(bytes[(y * width + x) * 4 + c]) / 127.5 - 1)
++        }
++      }
++    }
++    let graph = DynamicGraph()
++    let firstStage = FirstStage<Float16>(
++      filePath: vae, version: .ideogram4,
++      latentsScaling: ModelZoo.latentsScalingForModel(try registerIdeogram4Model()),
++      highPrecisionKeysAndValues: false, highPrecisionFallback: false,
++      tiledDecoding: TiledConfiguration(
++        isEnabled: false, tileSize: .init(width: 0, height: 0), tileOverlap: 0),
++      tiledDiffusion: TiledConfiguration(
++        isEnabled: false, tileSize: .init(width: 0, height: 0), tileOverlap: 0),
++      externalOnDemand: false, usesFlashAttention: false, alternativeFilePath: nil,
++      alternativeDecoderVersion: nil,
++      deviceProperties: DeviceProperties(
++        isFreadPreferred: false, memoryCapacity: .high, isNHWCPreferred: true,
++        cacheUri: FileManager.default.temporaryDirectory, isPartialOffloadPreferred: false))
++    let latent = firstStage.encode(
++      graph.variable(pixels.toGPU(0)), encoder: nil, cancellation: { _ in }
++    ).0
++    let tokens = Ideogram4ReferenceTokens(
++      firstStage.scale(latent[0..<1, 0..<latent.shape[1], 0..<latent.shape[2], 0..<32].copied()))
++    let values = tokens.rawValue.toCPU().copied()
++    var floats = [Float32]()
++    for i in 0..<tokens.shape[1] {
++      for k in 0..<512 { floats.append(Float32(values[0, i, k])) }
++    }
++    try floats.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(fileURLWithPath: output))
++  }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

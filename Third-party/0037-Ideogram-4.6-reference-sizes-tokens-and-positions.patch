@@ -1,0 +1,236 @@
+From b7632cf19e3662032787bf752a908ca040a7ff29 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 18:18:39 +0100
+Subject: [PATCH 37/41] Ideogram 4.6: reference sizes, tokens and positions
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Ideogram4_6References.swift       | 57 ++++++++++++
+ .../Sources/Models/Ideogram4.swift            | 31 ++++++-
+ .../Tests/Ideogram46Tests.swift               | 92 +++++++++++++++++++
+ 3 files changed, 178 insertions(+), 2 deletions(-)
+ create mode 100644 Libraries/SwiftDiffusion/Sources/Ideogram4_6References.swift
+
+diff --git a/Libraries/SwiftDiffusion/Sources/Ideogram4_6References.swift b/Libraries/SwiftDiffusion/Sources/Ideogram4_6References.swift
+new file mode 100644
+index 0000000..74b749a
+--- /dev/null
++++ b/Libraries/SwiftDiffusion/Sources/Ideogram4_6References.swift
+@@ -0,0 +1,57 @@
++import Foundation
++import NNC
++
++/// The reference pictures of Ideogram 4.6's editing (ideogram-oss/ideogram4.6, pipeline_ideogram4_6.py).
++/// A reference token covers 32x32 pixels: 4x4 latents of 32 channels.
++
++/// The size, in pixels, each reference is encoded at: its own proportions, sides multiple of 32, no
++/// larger than the output, and all together within the model's 20480 reference tokens.
++public func Ideogram4ReferenceSizes(
++  _ sources: [(height: Int, width: Int)], outputHeight: Int, outputWidth: Int
++) -> [(height: Int, width: Int)] {
++  let maxTokens = 20_480
++  let outputPixels = Double(outputHeight) * Double(outputWidth)
++  var shrink = 1.0
++  while true {
++    let sizes = sources.map { source -> (height: Int, width: Int) in
++      let pixels = max(1, Double(source.height) * Double(source.width))
++      let scale = min(1, (outputPixels / pixels).squareRoot()) * shrink
++      return (
++        height: max(32, Int(Double(source.height) * scale) / 32 * 32),
++        width: max(32, Int(Double(source.width) * scale) / 32 * 32))
++    }
++    let tokens = sizes.reduce(0) { $0 + $1.height / 32 * ($1.width / 32) }
++    // One token per picture is as small as it gets.
++    guard tokens > maxTokens, tokens > sources.count else { return sizes }
++    shrink *= min(0.999, (Double(maxTokens) / Double(tokens)).squareRoot())
++  }
++}
++
++/// A normalized latent `[1, h, w, 32]` as `[1, h/4 * w/4, 512]`, each token holding its 4x4 patch in
++/// row, column, channel order.
++public func Ideogram4ReferenceTokens<FloatType: TensorNumeric & BinaryFloatingPoint>(
++  _ latent: DynamicGraph.Tensor<FloatType>
++) -> DynamicGraph.Tensor<FloatType> {
++  let shape = latent.shape
++  precondition(shape.count == 4 && shape[0] == 1 && shape[3] == 32)
++  precondition(shape[1] % 4 == 0 && shape[2] % 4 == 0)
++  let height = shape[1] / 4
++  let width = shape[2] / 4
++  return latent.copied().reshaped(format: .NHWC, shape: [height, 4, width, 4, 32])
++    .permuted(0, 2, 1, 3, 4).contiguous().reshaped(.HWC(1, height * width, 512))
++}
++
++/// With reference pictures the prompt has no final assistant turn.
++public func Ideogram4Prompt(_ text: String, references: Int) -> String {
++  return "<|im_start|>user\n\(text)<|im_end|>\n"
++    + (references > 0 ? "" : "<|im_start|>assistant\n")
++}
++
++/// How many reference tokens follow the text in the context the sampler gets. With guidance the
++/// context holds them twice, after the negative text and after the positive one.
++public func Ideogram4ReferenceLength(
++  contextLength: Int, tokenLengthUncond: Int, tokenLengthCond: Int, isCfgEnabled: Bool
++) -> Int {
++  let textLength = (isCfgEnabled ? tokenLengthUncond : 0) + tokenLengthCond
++  return max(0, contextLength - textLength) / (isCfgEnabled ? 2 : 1)
++}
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift b/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
+index 67d3ba0..5bf2487 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
+@@ -57,15 +57,17 @@ public func Ideogram4TimeEmbedding<FloatType: TensorNumeric & BinaryFloatingPoin
+ }
+ 
+ public func Ideogram4RotaryPositionEmbedding<FloatType: TensorNumeric & BinaryFloatingPoint>(
+-  textLength: Int, gridHeight: Int, gridWidth: Int, of dataType: FloatType.Type = FloatType.self
++  textLength: Int, gridHeight: Int, gridWidth: Int,
++  referenceGrids: [(height: Int, width: Int)] = [], of dataType: FloatType.Type = FloatType.self
+ ) -> Tensor<FloatType> {
+   let headDim = 256
+   let half = headDim / 2
+   let theta: Double = 5_000_000
+   let imagePositionOffset = 65_536
+   let imageLength = gridHeight * gridWidth
++  let referenceLength = referenceGrids.reduce(0) { $0 + $1.height * $1.width }
+   var rotary = Tensor<FloatType>(
+-    .CPU, .NHWC(1, imageLength + textLength, 1, headDim))
++    .CPU, .NHWC(1, imageLength + textLength + referenceLength, 1, headDim))
+   for y in 0..<gridHeight {
+     for x in 0..<gridWidth {
+       let i = y * gridWidth + x
+@@ -92,6 +94,31 @@ public func Ideogram4RotaryPositionEmbedding<FloatType: TensorNumeric & BinaryFl
+       rotary[0, offset, 0, k * 2 + 1] = FloatType(sin(angle))
+     }
+   }
++  // Reference tokens follow the text, as in Ideogram 4.6's `_reference_position_ids`: each picture's
++  // grid starts one position past the previous one's longest side.
++  var offset = imageLength + textLength
++  var base = textLength
++  for grid in referenceGrids {
++    for y in 0..<grid.height {
++      for x in 0..<grid.width {
++        for k in 0..<half {
++          let position: Int
++          if k < 60 && k % 3 == 1 {
++            position = base + y
++          } else if k < 60 && k % 3 == 2 {
++            position = base + x
++          } else {
++            position = base
++          }
++          let angle = Double(position) / pow(theta, Double(k * 2) / Double(headDim))
++          rotary[0, offset, 0, k * 2] = FloatType(cos(angle))
++          rotary[0, offset, 0, k * 2 + 1] = FloatType(sin(angle))
++        }
++        offset += 1
++      }
++    }
++    base += max(grid.height, grid.width) + 1
++  }
+   return rotary
+ }
+ 
+diff --git a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+index ea592f9..2848f93 100644
+--- a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
++++ b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+@@ -171,4 +171,96 @@ final class Ideogram46Tests: XCTestCase {
+     XCTAssertFalse(Ideogram4_6Schedule.appliesTo(version: .ideogram4, hasReferenceProjector: false))
+     XCTAssertFalse(Ideogram4_6Schedule.appliesTo(version: .flux2, hasReferenceProjector: true))
+   }
++
++  // MARK: - References
++
++  private func sizes(_ sources: [(Int, Int)], output: (Int, Int)) -> [[Int]] {
++    Ideogram4ReferenceSizes(
++      sources.map { (height: $0.0, width: $0.1) }, outputHeight: output.0, outputWidth: output.1
++    ).map { [$0.height, $0.width] }
++  }
++
++  func testReferenceSizesKeepAnOnGridCanvas() {
++    XCTAssertEqual(sizes([(1_024, 1_024)], output: (1_024, 1_024)), [[1_024, 1_024]])
++  }
++
++  func testReferenceSizesShrinkToTheOutputArea() {
++    XCTAssertEqual(sizes([(3_000, 2_000)], output: (1_024, 1_024)), [[1_248, 832]])
++  }
++
++  func testReferenceSizesNeverGoBelowOneToken() {
++    for size in sizes([(20, 4_000), (1, 1)], output: (1_024, 1_024)) {
++      for side in size {
++        XCTAssertGreaterThanOrEqual(side, 32)
++        XCTAssertEqual(side % 32, 0)
++      }
++    }
++  }
++
++  func testReferenceSizesStayWithinTheTokenBudget() {
++    let result = sizes(Array(repeating: (2_048, 2_048), count: 8), output: (2_048, 2_048))
++    XCTAssertEqual(result.count, 8)
++    XCTAssertLessThanOrEqual(result.reduce(0) { $0 + $1[0] / 32 * ($1[1] / 32) }, 20_480)
++    XCTAssertEqual(Set(result).count, 1)
++  }
++
++  func testReferenceTokensPackRowColumnChannel() {
++    let graph = DynamicGraph()
++    var latent = Tensor<Float32>(.CPU, .NHWC(1, 4, 8, 32))
++    for y in 0..<4 {
++      for x in 0..<8 {
++        for c in 0..<32 { latent[0, y, x, c] = Float32(y * 10_000 + x * 100 + c) }
++      }
++    }
++    // The engine runs on the GPU; the CPU path of s4nnc does not take these permutations.
++    let tokens = Ideogram4ReferenceTokens(graph.variable(latent.toGPU(0)))
++    XCTAssertEqual(Array(tokens.shape), [1, 2, 512])
++    let values = tokens.rawValue.toCPU().copied()
++    let index: Int = 2 * 128 + 3 * 32 + 5
++    let expected: Float32 = 20_705
++    XCTAssertEqual(values[0, 1, index], expected)
++    let first: Float32 = 0
++    XCTAssertEqual(values[0, 0, 0], first)
++  }
++
++  func testPromptDropsTheAssistantTurnWithReferences() {
++    XCTAssertEqual(
++      Ideogram4Prompt("x", references: 0), "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n")
++    XCTAssertEqual(Ideogram4Prompt("x", references: 2), "<|im_start|>user\nx<|im_end|>\n")
++  }
++
++  func testReferenceLength() {
++    XCTAssertEqual(
++      Ideogram4ReferenceLength(
++        contextLength: 130, tokenLengthUncond: 0, tokenLengthCond: 100, isCfgEnabled: false), 30)
++    XCTAssertEqual(
++      Ideogram4ReferenceLength(
++        contextLength: 260, tokenLengthUncond: 100, tokenLengthCond: 100, isCfgEnabled: true), 30)
++    XCTAssertEqual(
++      Ideogram4ReferenceLength(
++        contextLength: 100, tokenLengthUncond: 0, tokenLengthCond: 100, isCfgEnabled: false), 0)
++  }
++
++  func testReferencePositions() {
++    let plain = Ideogram4RotaryPositionEmbedding(
++      textLength: 10, gridHeight: 2, gridWidth: 2, of: Float32.self)
++    let rotary = Ideogram4RotaryPositionEmbedding(
++      textLength: 10, gridHeight: 2, gridWidth: 2,
++      referenceGrids: [(height: 2, width: 3), (height: 4, width: 2)], of: Float32.self)
++    XCTAssertEqual(rotary.shape[1], 4 + 10 + 6 + 8)
++    for i in 0..<14 {
++      for k in 0..<256 { XCTAssertEqual(rotary[0, i, 0, k], plain[0, i, 0, k]) }
++    }
++    func check(_ row: Int, _ positions: [Int]) {
++      for (k, p) in positions.enumerated() {
++        let angle = Double(p) / pow(5_000_000, Double(k * 2) / 256)
++        XCTAssertEqual(rotary[0, row, 0, k * 2], Float32(cos(angle)), accuracy: 1e-6)
++        XCTAssertEqual(rotary[0, row, 0, k * 2 + 1], Float32(sin(angle)), accuracy: 1e-6)
++      }
++    }
++    // k = 0, 1, 2 read t, h and w.
++    check(14, [10, 10, 10])
++    check(20, [14, 14, 14])
++    check(27, [14, 17, 15])
++  }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,110 @@
+From 45daf34f03aec2418f80268a2b0873445c467878 Mon Sep 17 00:00:00 2001
+From: Antonio D'Achille <existenz70@gmail.com>
+Date: Thu, 10 Dec 2026 19:23:01 +0100
+Subject: [PATCH 40/41] Ideogram 4.6: load the reference projector under the
+ key it is stored with
+
+The fixed encoder asked for "__ref_proj__", which the store wraps again: nothing
+was read and the references were projected by untouched weights.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Models/Ideogram4.swift            | 12 +++++++
+ .../Sources/UNetFixedEncoder.swift            | 10 ++----
+ .../Tests/Ideogram46Tests.swift               | 31 ++++++++++++++++++-
+ 3 files changed, 45 insertions(+), 8 deletions(-)
+
+diff --git a/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift b/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
+index 5bf2487..0f702fc 100644
+--- a/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
++++ b/Libraries/SwiftDiffusion/Sources/Models/Ideogram4.swift
+@@ -27,6 +27,18 @@ public func Ideogram4HasReferenceProjector(graph: DynamicGraph, filePath: String
+   return hasReferenceProjector
+ }
+ 
++/// Loads the reference projector, once compiled, from an Ideogram 4.6 file. A key that is not there leaves the
++/// weights as they were, without a word.
++public func Ideogram4ReadReferenceProjector(
++  _ projector: Model, graph: DynamicGraph, filePath: String, codec: DynamicGraph.Store.Codec
++) {
++  graph.openStore(
++    filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
++  ) { store in
++    store.read("ref_proj", model: projector, codec: codec)
++  }
++}
++
+ /// A reference token is 4x4 latents of 32 channels (512 values). Stored under "ref_proj"; the
+ /// indicator embeddings of Ideogram 4.6 are already folded into its bias.
+ public func Ideogram4ReferenceProjector() -> (ModelWeightMapper, Model) {
+diff --git a/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift b/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
+index 1d754df..59e5df0 100644
+--- a/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
++++ b/Libraries/SwiftDiffusion/Sources/UNetFixedEncoder.swift
+@@ -742,13 +742,9 @@ extension UNetFixedEncoder {
+         let (_, referenceProjector) = Ideogram4ReferenceProjector()
+         referenceProjector.maxConcurrency = .limit(4)
+         referenceProjector.compile(inputs: tokens)
+-        graph.openStore(
+-          filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
+-        ) { store in
+-          store.read(
+-            "__ref_proj__", model: referenceProjector,
+-            codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData])
+-        }
++        Ideogram4ReadReferenceProjector(
++          referenceProjector, graph: graph, filePath: filePath,
++          codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData])
+         let references = referenceProjector(inputs: tokens)[0].as(of: FloatType.self)
+         let text = DynamicGraph.Tensor<FloatType>(context)
+         // With guidance both halves get the references.
+diff --git a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+index 8e99706..d34598b 100644
+--- a/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
++++ b/Libraries/SwiftDiffusion/Tests/Ideogram46Tests.swift
+@@ -105,7 +105,8 @@ final class Ideogram46Tests: XCTestCase {
+     let input = graph.variable(x.toGPU(0))
+     let (_, projector) = Ideogram4ReferenceProjector()
+     projector.compile(inputs: input)
+-    graph.openStore(ckpt.path, flags: .readOnly) { $0.read("ref_proj", model: projector) }
++    Ideogram4ReadReferenceProjector(
++      projector, graph: graph, filePath: ckpt.path, codec: [.jit, .q6p, .q8p, .i8x, .ezm7, .externalData])
+     let output = projector(inputs: input)[0].as(of: Float16.self).rawValue.toCPU()
+     XCTAssertEqual(output[0, 0], 3.5)
+     XCTAssertEqual(output[0, 4_607], 3.5)
+@@ -322,4 +323,32 @@ final class Ideogram46Tests: XCTestCase {
+     }
+     try floats.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(fileURLWithPath: output))
+   }
++
++  /// By hand: loads the reference projector from a converted model as the fixed encoder does and writes its answer to
++  /// the tokens of a file, to compare it with Ideogram's weights.
++  func testWritesProjectedReferenceTokensForComparison() throws {
++    let environment = ProcessInfo.processInfo.environment
++    guard let model = environment["IDEOGRAM46_MODEL"], let input = environment["IDEOGRAM46_TOKENS_IN"],
++      let output = environment["IDEOGRAM46_PROJECTED_OUT"]
++    else { throw XCTSkip("IDEOGRAM46_MODEL, IDEOGRAM46_TOKENS_IN and IDEOGRAM46_PROJECTED_OUT are not set") }
++    let values = try Data(contentsOf: URL(fileURLWithPath: input)).withUnsafeBytes {
++      Array($0.bindMemory(to: Float.self))
++    }
++    let length = values.count / 512
++    var tokens = Tensor<Float16>(.CPU, .HWC(1, length, 512))
++    for i in 0..<length { for j in 0..<512 { tokens[0, i, j] = Float16(values[i * 512 + j]) } }
++    let graph = DynamicGraph()
++    var projected = [Float]()
++    graph.withNoGrad {
++      let x = graph.variable(tokens.toGPU(0))
++      let (_, projector) = Ideogram4ReferenceProjector()
++      projector.maxConcurrency = .limit(4)
++      projector.compile(inputs: x)
++      Ideogram4ReadReferenceProjector(
++        projector, graph: graph, filePath: model, codec: [.jit, .q6p, .q8p, .i8x, .ezm7, .externalData])
++      let y = projector(inputs: x)[0].as(of: Float16.self).toCPU()
++      for i in 0..<length { for j in 0..<y.shape[2] { projected.append(Float(y[0, i, j])) } }
++    }
++    try projected.withUnsafeBytes { Data($0) }.write(to: URL(fileURLWithPath: output))
++  }
+ }
+-- 
+2.54.0 (Apple Git-157)
+
