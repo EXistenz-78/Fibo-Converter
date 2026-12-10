@@ -55,6 +55,8 @@ public enum Ideogram46Conversion {
       "name": file == model("i8x") ? "Ideogram 4.6 dev (8-bit S)" : "Ideogram 4.6 dev",
       "file": file, "version": "ideogram_4", "text_encoder": textEncoder, "autoencoder": vae,
       "default_scale": 16, "prefix": "", "upcast_attention": false,
+      // Editing: the canvas and the Moodboard pictures are references.
+      "modifier": "kontext",
       "objective": ["u": ["condition_scale": 1000]],
       "noise_discretization": ["rf": ["_0": ["sigma_min": 0, "sigma_max": 1, "condition_scale": 1000]]],
       "note":

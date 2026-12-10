@@ -100,7 +100,7 @@ final class Ideogram46ConversionTests: XCTestCase {
     XCTAssertEqual(entry["default_scale"] as? Int, 16)
     XCTAssertEqual((entry["objective"] as? [String: [String: Int]])?["u"]?["condition_scale"], 1000)
     XCTAssertNotNil((entry["noise_discretization"] as? [String: Any])?["rf"])
-    XCTAssertNil(entry["modifier"])
+    XCTAssertEqual(entry["modifier"] as? String, "kontext")
     let note = entry["note"] as? String ?? ""
     for setting in ["12 steps", "guidance 1", "Shift 1", "DDIM Trailing"] {
       XCTAssertTrue(note.contains(setting), setting)

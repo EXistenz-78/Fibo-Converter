@@ -56,7 +56,7 @@ registers them in the models folder's `custom.json`:
   [ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) (about 18.6 GB), converts the model
   and quantizes it to 8-bit S (about 9.5 GB; f16 about 18.6 GB). Needs `qwen_3_vl_8b_instruct_q8p.ckpt` and
   `flux_2_vae_f16.ckpt` already in the models folder (an Ideogram 4 download brings both) and about 57 GB free while it
-  runs. Text to image only for now. Use 12 steps, guidance 1, Shift 1, DDIM Trailing. Read its licence: non-commercial,
+  runs. Text to image and editing with reference pictures (canvas and Moodboard). Use 12 steps, guidance 1, Shift 1, DDIM Trailing. Read its licence: non-commercial,
   with commercial use only under US$1M of yearly revenue. It runs only on a server with patches `0033`-`0036`. The 8-bit S model
   converted from the real weights has made correct pictures at 1024 and 2048 px; the f16 model has not been tried.
 

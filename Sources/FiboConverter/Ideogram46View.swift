@@ -104,7 +104,7 @@ struct Ideogram46View: View {
               Text("Both").tag(Precision.both)
             }
             .pickerStyle(.radioGroup)
-            Text("Ideogram 4.6 runs only on the server of DT Hub. Text to image for now; editing with reference images will come later.")
+            Text("Ideogram 4.6 runs only on the server of DT Hub. It makes images from text and edits them: the canvas and the Moodboard pictures are the references.")
               .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if Settings.helpersFolder == nil {
               Text("The conversion tools are missing from this copy of the app.").foregroundStyle(.red)
